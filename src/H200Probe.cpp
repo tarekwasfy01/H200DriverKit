@@ -9,6 +9,7 @@
 #include <mach/kmod.h>
 #include <kern/clock.h>
 #include <IOKit/scsi/spi/IOSCSIParallelInterfaceController.h>
+#include <IOKit/scsi/spi/IOSCSIParallelControllerCharacteristics.h>
 #include <IOKit/storage/IOStorageProtocolCharacteristics.h>
 
 #include "IOCFacts.hpp"
@@ -526,7 +527,7 @@ bool H200SASController::InitializeController() {
     gH200DebugEnabled = getProperty("H200Debug") == kOSBooleanTrue;
     H200_DEBUG_LOG("SAS InitializeController begin provider=%s\n",
                    getProvider() ? getProvider()->getName() : "<none>");
-    readOnlyMode_ = getProperty("H200ReadOnly") == kOSBooleanTrue;
+    readOnlyMode_ = getProperty("H200ReadOnly") != kOSBooleanFalse;
     if (auto *target = OSDynamicCast(OSNumber, getProperty("H200WriteTestTarget"))) {
         const UInt32 targetID = target->unsigned32BitValue();
         if (targetID > kSASHighestTargetIdentifier) {
@@ -712,6 +713,7 @@ void H200SASController::ReportHBAConstraints(OSDictionary *constraints) {
     valid = setConstraint(kIOMaximumSegmentByteCountWriteKey, maxSegmentBytes) && valid;
     valid = setConstraint(kIOMaximumSegmentAddressableBitCountKey, 64) && valid;
     valid = setConstraint(kIOMinimumSegmentAlignmentByteCountKey, 4) && valid;
+    valid = setConstraint(kIOMinimumHBADataAlignmentMaskKey, 0xFFFFFFFFFFFFFFFCULL) && valid;
     H200_DEBUG_LOG("HBA DMA constraints segments=%llu segmentBytes=%llu addressBits=64 alignment=4 published=%u\n",
         static_cast<unsigned long long>(maxSegments),
         static_cast<unsigned long long>(maxSegmentBytes), valid);

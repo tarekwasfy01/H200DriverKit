@@ -42,7 +42,7 @@
 			<key>H200Debug</key>
 			<false/>
 			<key>H200ReadOnly</key>
-			<false/>
+			<true/>
 			<key>H200WriteTestTarget</key>
 			<integer>0</integer>
 			<key>IOProviderClass</key>

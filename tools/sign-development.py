@@ -13,6 +13,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER_ID = "com.tarekwasfy.h200.driver"
 HOST_ID = "com.tarekwasfy.h200"
+PCI_ENTITLEMENT = "com.apple.developer.driverkit.transport.pci"
+BUILTIN_ENTITLEMENT = "com.apple.developer.driverkit.builtin"
 
 
 def run(*args, capture=False):
@@ -44,8 +46,9 @@ def pci_match_is_subset(required, granted):
 
 
 def entitlement_permitted(key, required, granted):
-    if key == "com.apple.developer.driverkit.transport.pci":
+    if key == PCI_ENTITLEMENT:
         return isinstance(required, list) and isinstance(granted, list) and all(
+            (item == BUILTIN_ENTITLEMENT and item in granted) if isinstance(item, str) else
             isinstance(item, dict) and any(
                 isinstance(grant, dict) and set(item) == set(grant) == {"IOPCIPrimaryMatch"}
                 and pci_match_is_subset(item["IOPCIPrimaryMatch"], grant["IOPCIPrimaryMatch"])
@@ -68,7 +71,7 @@ def verify_certificate(bundle, profile_path):
             raise ValueError("Signing certificate is not authorized by the profile")
 
 
-def prepare(profile_path, template_path, bundle_id):
+def prepare(profile_path, template_path, bundle_id, include_builtin=False):
     profile = profile_payload(profile_path)
     import datetime
     expiry = profile.get("ExpirationDate")
@@ -84,6 +87,10 @@ def prepare(profile_path, template_path, bundle_id):
     if not app_key or not permitted(team + "." + bundle_id, grants[app_key]):
         raise ValueError("Profile does not authorize the requested bundle ID")
     entitlements = plistlib.loads(template_path.read_bytes())
+    if include_builtin:
+        if BUILTIN_ENTITLEMENT not in grants.get(PCI_ENTITLEMENT, []):
+            raise ValueError("Profile does not grant the PCI built-in entitlement")
+        entitlements[PCI_ENTITLEMENT].append(BUILTIN_ENTITLEMENT)
     for key, value in entitlements.items():
         if key not in grants or not entitlement_permitted(key, value, grants[key]):
             raise ValueError("Profile does not authorize a required entitlement: " + key)
@@ -101,6 +108,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--identity", required=True, help="Local codesign identity name or SHA-1")
     parser.add_argument("--keychain", type=Path, help="Optional local signing keychain")
+    parser.add_argument("--builtin", action="store_true", help="Use the PCI built-in grant if present in the profile")
     parser.add_argument("--driver-profile", required=True, type=Path)
     parser.add_argument("--host-profile", required=True, type=Path)
     parser.add_argument("--app", type=Path, default=ROOT / "build/driverkit/H200Host.app")
@@ -110,7 +118,7 @@ def main():
         parser.error("Output already exists; choose a fresh output path")
     if not (args.app / "Contents/MacOS/H200Host").is_file():
         parser.error("Build the host app first")
-    dt, de = prepare(args.driver_profile, ROOT / "driverkit/H200Driver.Development.entitlements", DRIVER_ID)
+    dt, de = prepare(args.driver_profile, ROOT / "driverkit/H200Driver.Development.entitlements", DRIVER_ID, args.builtin)
     ht, he = prepare(args.host_profile, ROOT / "driverkit/Host.entitlements", HOST_ID)
     if dt != ht:
         parser.error("Host and driver profiles must belong to the same team")

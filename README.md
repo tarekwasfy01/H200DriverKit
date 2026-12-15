@@ -139,3 +139,21 @@ Eine lesende Zusammenfassung ohne Seriennummern oder rohe Systemlogs liefert
 Subsystem-ID, die `built-in`-Eigenschaft und die genannte Fehlermeldung. Die
 Anfrage sollte klären, ob eine passende DriverKit-Builtin-Freigabe für diese
 Hardware erhältlich ist.
+
+Falls Apple den String `com.apple.developer.driverkit.builtin` im
+PCI-Entitlement des Entwicklungsprofils gewährt, kann die Signatur mit
+`--builtin` bei `tools/sign-development.py` oder
+`tools/sign-with-temporary-keychain.py` erstellt werden. Ohne diese Freigabe
+bricht die Signierung ab. `tools/verify-signed.py --builtin <App>` prüft die
+Variante. Eine bloße Änderung der Entitlements-Datei erteilt keine Berechtigung.
+
+Für Apple eignet sich folgende Anfrage im
+[Developer Support](https://developer.apple.com/contact/)
+
+> Our development-signed PCI/SCSI DriverKit extension matches a Dell H200
+> (PCI 1000:0072, subsystem 1028:1f1c). macOS reports “provider entitlements
+> check failed”. The provider has a `built-in` property with data `00`.
+> The published IOPCIDevice implementation checks for the
+> `com.apple.developer.driverkit.builtin` string in the PCI entitlement array.
+> Can Apple authorize this capability for our development profile, and what
+> is the supported request and signing procedure for this hardware?

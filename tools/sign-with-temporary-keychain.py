@@ -28,6 +28,7 @@ def main():
     for name in ("key", "certificate", "driver-profile", "host-profile", "output"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--app", type=Path, default=ROOT / "build/driverkit/H200Host.app")
+    parser.add_argument("--builtin", action="store_true", help="Require the PCI built-in profile grant")
     args = parser.parse_args()
     if args.output.exists() or args.output.is_symlink():
         parser.error("Choose a fresh output path")
@@ -61,7 +62,8 @@ def main():
             run(["/usr/bin/python3", "-B", str(ROOT / "tools/sign-development.py"),
                  "--identity", identity, "--keychain", str(keychain),
                  "--driver-profile", str(args.driver_profile), "--host-profile", str(args.host_profile),
-                 "--app", str(args.app), "--output", str(args.output)])
+                 "--app", str(args.app), "--output", str(args.output),
+                 *(["--builtin"] if args.builtin else [])])
         finally:
             if keychain.exists():
                 subprocess.run([SECURITY, "delete-keychain", str(keychain)], capture_output=True)
