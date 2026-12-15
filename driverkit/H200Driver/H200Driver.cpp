@@ -5,6 +5,8 @@
 #include <DriverKit/OSDictionary.h>
 #include <DriverKit/OSBoolean.h>
 #include <DriverKit/OSString.h>
+#include <DriverKit/OSNumber.h>
+#include <DriverKit/IOKitKeys.h>
 #include "MPTWriteAuthorization.hpp"
 #include <DriverKit/IODispatchQueue.h>
 #include <DriverKit/IOInterruptDispatchSource.h>
@@ -205,10 +207,39 @@ kern_return_t IMPL(H200Driver, SetPowerState) {
     return SetPowerState(powerFlags, SUPERDISPATCH);
 }
 
+// The framework must receive every required constraint before controller
+// initialization returns. Each task currently uses one contiguous DMA SGE.
+static OSDictionary *makeHBAConstraints() {
+    struct Constraint { const char *key; uint64_t value; };
+    const Constraint values[] = {
+        {kIOMaximumSegmentCountReadKey, 1},
+        {kIOMaximumSegmentCountWriteKey, 1},
+        {kIOMaximumSegmentByteCountReadKey, MPI2_SGE_LENGTH_MASK},
+        {kIOMaximumSegmentByteCountWriteKey, MPI2_SGE_LENGTH_MASK},
+        {kIOMinimumSegmentAlignmentByteCountKey, 4},
+        {kIOMaximumSegmentAddressableBitCountKey, 64},
+        {kIOMinimumHBADataAlignmentMaskKey, 0xFFFFFFFFFFFFFFFCULL},
+    };
+    OSDictionary *constraints = OSDictionary::withCapacity(sizeof(values) / sizeof(values[0]));
+    if (!constraints) return nullptr;
+    for (const auto &value : values) {
+        OSNumber *number = OSNumber::withNumber(value.value, 64);
+        bool ok = number && constraints->setObject(value.key, number);
+        if (number) number->release();
+        if (!ok) { constraints->release(); return nullptr; }
+    }
+    return constraints;
+}
+
 kern_return_t IMPL(H200Driver, UserInitializeController) {
     if (!ivars || ivars->state) return kIOReturnNotReady;
     if (!enabledProperty(this, "H200EnableControllerBringup") &&
         !enabledProperty(this, "H200EnableIOCFacts")) return kIOReturnUnsupported;
+    OSDictionary *constraints = makeHBAConstraints();
+    if (!constraints) return kIOReturnNoMemory;
+    kern_return_t constraintsResult = UserReportHBAConstraints(constraints);
+    constraints->release();
+    if (constraintsResult != kIOReturnSuccess) return constraintsResult;
     auto *pci = OSDynamicCast(IOPCIDevice, GetProvider());
     if (!pci || pci->Open(this) != kIOReturnSuccess) return kIOReturnNotOpen;
     uint32_t id = 0, subsystem = 0;

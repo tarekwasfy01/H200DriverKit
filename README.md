@@ -30,6 +30,9 @@ Die Optionen beeinflussen nur das erzeugte Bundle.
 
 - PCI-Matching, BAR-Zugriff, DMA, MSI, IOC-Initialisierung, Discovery und
   SCSI-Completion sind im DriverKit-Adapter verdrahtet.
+- Die SCSI-Controller-Initialisierung meldet die erforderlichen
+  DMA-Grenzen an DriverKit. Der Adapter fordert einen Datenabschnitt pro
+  Auftrag mit vier Byte Ausrichtung an.
 - Task Management, Watchdog, Event-ACK und Topologieabgleich sind vorhanden.
   Bei Fehlern wird I/O gestoppt und ein bestätigter IOC-Reset vor Freigabe
   von DMA verlangt. Ein fehlgeschlagener Reset hält Speicher zurück.
@@ -66,6 +69,12 @@ Deaktivierung. Eine Development-Signatur erlaubt keine allgemeine Verteilung.
 ```sh
 ./tools/verify-signed.py build/signed/H200Host.app
 ```
+
+Liegt die lokale Signieridentität als Schlüssel und Zertifikat vor, kann
+`tools/sign-with-temporary-keychain.py` diese für die Signatur vorübergehend
+importieren. Die Optionen zeigt `--help`. Das Skript entfernt den temporären
+Schlüsselbund anschließend und stellt die Suchliste wieder her. Schlüssel und
+Profile dürfen außerhalb des Repositories verbleiben.
 
 Signierte lokale Bundles und Profile liegen unter `build/` und werden nicht
 versioniert. `--probe` führt keine IOC-Initialisierung aus. Auch die Probe
