@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#pragma once
+#include "IOCFacts.hpp"
+#include "IOCInit.hpp"
+#include "IOCReset.hpp"
+#include "MPTConfigTransport.hpp"
+#include "MPTSubmission.hpp"
+#include "SASDeviceTargetMap.hpp"
+
+enum class MPTSessionResult : uint8_t {
+    success, alreadyStarted, notReady, factsFailed, invalidCredits,
+    initFailed, discoveryFailed, topologyFailed
+};
+
+// Serialized controller lifecycle shared by platform adapters. The caller owns
+// the register and DMA adapters, stops new I/O before stopAfterQuiesce(), and
+// completes or quarantines all outstanding data mappings separately.
+template<class Registers, class Dma>
+class MPTControllerSession {
+public:
+    using Queues = MPTQueues<Dma>;
+    MPTControllerSession(Registers &registers, Dma &dma)
+        : registers_(registers), dma_(dma), queues_(dma), replies_(queues_),
+          poster_(registers), initializer_(registers, queues_),
+          config_(registers, queues_, slots_, replies_, poster_, ackSMID_),
+          submission_(queues_, slots_, poster_) {}
+    MPTControllerSession(const MPTControllerSession &) = delete;
+    MPTControllerSession &operator=(const MPTControllerSession &) = delete;
+    ~MPTControllerSession() {
+        // Destruction must never silently free memory still owned by the IOC.
+        if (iocMayOwnDMA_) dma_.abandonForSafety();
+    }
+
+    MPTSessionResult start() {
+        if (iocMayOwnDMA_ || running_) return MPTSessionResult::alreadyStarted;
+        const uint32_t doorbell = registers_.read(MPI2_DOORBELL_OFFSET);
+        if (doorbell == UINT32_MAX || (doorbell & MPI2_DOORBELL_USED) ||
+            (doorbell & MPI2_IOC_STATE_MASK) != MPI2_IOC_STATE_READY)
+            return MPTSessionResult::notReady;
+        if (IOCFactsReader<Registers>(registers_).read(facts_) != FactsResult::success)
+            return MPTSessionResult::factsFailed;
+        MPTRequestSlotLayout layout{};
+        if (!MPTRequestSlotLayout::make(facts_, layout) ||
+            !slots_.initialize(layout.normalTaskCount, layout.firstNormalSMID))
+            return MPTSessionResult::invalidCredits;
+        ackSMID_ = layout.eventAckSMID;
+        taskManagementSMID_ = layout.taskManagementSMID;
+        const auto init = initializer_.initialize(facts_);
+        iocMayOwnDMA_ = initializer_.initialized() || initializer_.retainsDmaForRecovery();
+        if (init != IOCInitResult::success) return MPTSessionResult::initFailed;
+        if (!config_.enableSASDiscovery() || !config_.waitForDiscovery(60000))
+            return MPTSessionResult::discoveryFailed;
+        SASDeviceList discovered{};
+        SASDeviceDiscovery discovery(config_);
+        if (!discovery.enumerate([&discovered](const SASDeviceRecord &record) {
+                return discovered.append(record);
+            }) || !SASDeviceTargetMap::rebuild(targets_, discovered, scratch_))
+            return MPTSessionResult::topologyFailed;
+        memcpy(targets_, scratch_, sizeof(targets_));
+        memset(usedTargetIDs_, 0, sizeof(usedTargetIDs_));
+        for (unsigned id = 1; id < 128; ++id) usedTargetIDs_[id] = targets_[id].eligibleSCSITarget();
+        running_ = true;
+        return MPTSessionResult::success;
+    }
+
+    // Only call after submission is stopped and the platform has retained all
+    // outstanding task mappings. A failed reset leaves queue DMA quarantined.
+    bool stopAfterQuiesce() {
+        running_ = false;
+        if (!iocMayOwnDMA_) return true;
+        if (MPIMessageUnitResetToReady(registers_) != IOCResetResult::success ||
+            !initializer_.releaseAfterConfirmedReset()) return false;
+        iocMayOwnDMA_ = false;
+        config_.resetAfterConfirmedIOCReset();
+        replies_.resetAfterConfirmedIOCReset();
+        memset(targets_, 0, sizeof(targets_));
+        return true;
+    }
+
+    // Caller has stopped submissions, drained all SCSI tasks and owns the
+    // reply consumer exclusively. Preserve IDs for surviving SAS addresses.
+    bool refreshTopologyAfterDrain() {
+        if (!running_ || slots_.activeCount() || !config_.idleForPolledConfig()) return false;
+        SASDeviceList discovered{};
+        SASDeviceDiscovery discovery(config_);
+        if (!discovery.enumerate([&discovered](const SASDeviceRecord &record) {
+                return discovered.append(record);
+            }) || !SASDeviceTargetMap::rebuild(targets_, discovered, scratch_, usedTargetIDs_)) return false;
+        memcpy(targets_, scratch_, sizeof(targets_));
+        for (unsigned id = 1; id < 128; ++id)
+            if (targets_[id].eligibleSCSITarget()) usedTargetIDs_[id] = true;
+        return true;
+    }
+
+    bool running() const { return running_; }
+    const MPI2_IOC_FACTS_REPLY &facts() const { return facts_; }
+    const SASDeviceRecord *targets() const { return targets_; }
+    uint16_t taskManagementSMID() const { return taskManagementSMID_; }
+    Registers &registers() { return registers_; }
+    Queues &queues() { return queues_; }
+    MPTCommandSlots &slots() { return slots_; }
+    MPTReplyQueue<Queues> &replies() { return replies_; }
+    MPTSubmission<Queues, Registers> &submission() { return submission_; }
+    MPTConfigTransport<Registers, Queues> &config() { return config_; }
+private:
+    Registers &registers_;
+    Dma &dma_;
+    Queues queues_;
+    MPTCommandSlots slots_;
+    MPTReplyQueue<Queues> replies_;
+    MPTRequestPoster<Registers> poster_;
+    IOCInitializer<Registers, Queues> initializer_;
+    uint16_t ackSMID_ = 0, taskManagementSMID_ = 0;
+    MPTConfigTransport<Registers, Queues> config_;
+    MPTSubmission<Queues, Registers> submission_;
+    MPI2_IOC_FACTS_REPLY facts_{};
+    SASDeviceRecord targets_[128]{}, scratch_[128]{};
+    bool usedTargetIDs_[128]{};
+    bool running_ = false, iocMayOwnDMA_ = false;
+};

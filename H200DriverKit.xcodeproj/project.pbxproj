@@ -1,0 +1,356 @@
+// !$*UTF8*$!
+{
+	"archiveVersion" = 1;
+	"classes" = {
+	};
+	"objectVersion" = 56;
+	"objects" = {
+		"EEFB725BDEE6B254D3B61FF4" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.iig";
+			"path" = "driverkit/H200Driver/H200Driver.iig";
+			"sourceTree" = "<group>";
+		};
+		"EC59836F769F480E668475AD" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.cpp.cpp";
+			"path" = "driverkit/H200Driver/DriverKitCoreCompile.cpp";
+			"sourceTree" = "<group>";
+		};
+		"A5B50343C8EDED95C0A971FF" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.cpp.cpp";
+			"path" = "driverkit/H200Driver/H200Driver.cpp";
+			"sourceTree" = "<group>";
+		};
+		"A33603BF79F74B056172D43B" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "driverkit/Host/main.swift";
+			"sourceTree" = "<group>";
+		};
+		"0A392F6BB9699338C0A8309C" = {
+			"isa" = "PBXFileReference";
+			"explicitFileType" = "wrapper.driver-extension";
+			"includeInIndex" = 0;
+			"path" = "com.tarekwasfy.h200.driver.dext";
+			"sourceTree" = "BUILT_PRODUCTS_DIR";
+		};
+		"A172CEDCAE47474B615C54D5" = {
+			"isa" = "PBXFileReference";
+			"explicitFileType" = "wrapper.application";
+			"includeInIndex" = 0;
+			"path" = "H200Host.app";
+			"sourceTree" = "BUILT_PRODUCTS_DIR";
+		};
+		"5E0CBA1E6E964607D4C3F266" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "EEFB725BDEE6B254D3B61FF4";
+		};
+		"ADB1D1F0A6B2F1A2E33392EA" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "A5B50343C8EDED95C0A971FF";
+		};
+		"0C56D1A2660FF6136250AF45" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "EC59836F769F480E668475AD";
+		};
+		"BB617EED336DBE99F19BA634" = {
+			"isa" = "PBXSourcesBuildPhase";
+			"buildActionMask" = 2147483647;
+			"files" = (
+				"5E0CBA1E6E964607D4C3F266",
+				"ADB1D1F0A6B2F1A2E33392EA",
+				"0C56D1A2660FF6136250AF45",
+			);
+			"runOnlyForDeploymentPostprocessing" = 0;
+		};
+		"2A474E985B5DA86522F00F42" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "A33603BF79F74B056172D43B";
+		};
+		"512A67A79E198F6B8615197F" = {
+			"isa" = "PBXSourcesBuildPhase";
+			"buildActionMask" = 2147483647;
+			"files" = (
+				"2A474E985B5DA86522F00F42",
+			);
+			"runOnlyForDeploymentPostprocessing" = 0;
+		};
+		"D3BAD8E769676AC8824EF4B4" = {
+			"isa" = "PBXFrameworksBuildPhase";
+			"buildActionMask" = 2147483647;
+			"files" = (
+			);
+			"runOnlyForDeploymentPostprocessing" = 0;
+		};
+		"19A9D10ED8C3C6961BF8CF69" = {
+			"isa" = "PBXFrameworksBuildPhase";
+			"buildActionMask" = 2147483647;
+			"files" = (
+			);
+			"runOnlyForDeploymentPostprocessing" = 0;
+		};
+		"9045D990A8A530E924B0300D" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "0A392F6BB9699338C0A8309C";
+			"settings" = {
+				"ATTRIBUTES" = (
+					"CodeSignOnCopy",
+					"RemoveHeadersOnCopy",
+				);
+			};
+		};
+		"8A1EED22144C3F04485A69EE" = {
+			"isa" = "PBXCopyFilesBuildPhase";
+			"buildActionMask" = 2147483647;
+			"files" = (
+				"9045D990A8A530E924B0300D",
+			);
+			"runOnlyForDeploymentPostprocessing" = 0;
+			"dstPath" = "$(SYSTEM_EXTENSIONS_FOLDER_PATH)";
+			"dstSubfolderSpec" = 1;
+			"name" = "Embed System Extensions";
+		};
+		"A06D67BFB6E2C35896D0DED1" = {
+			"isa" = "XCBuildConfiguration";
+			"buildSettings" = {
+				"CLANG_CXX_LANGUAGE_STANDARD" = "c++17";
+				"CLANG_ENABLE_MODULES" = "YES";
+				"CODE_SIGN_STYLE" = "Manual";
+				"DEVELOPMENT_TEAM" = "9NND3237CS";
+				"CURRENT_PROJECT_VERSION" = "1";
+				"MARKETING_VERSION" = "0.1.0";
+				"GENERATE_INFOPLIST_FILE" = "YES";
+				"SWIFT_VERSION" = "5.0";
+			};
+			"name" = "Debug";
+		};
+		"BCEE7239182F4A06F96EBAEC" = {
+			"isa" = "XCBuildConfiguration";
+			"buildSettings" = {
+				"CLANG_CXX_LANGUAGE_STANDARD" = "c++17";
+				"CLANG_ENABLE_MODULES" = "YES";
+				"CODE_SIGN_STYLE" = "Manual";
+				"DEVELOPMENT_TEAM" = "9NND3237CS";
+				"CURRENT_PROJECT_VERSION" = "1";
+				"MARKETING_VERSION" = "0.1.0";
+				"GENERATE_INFOPLIST_FILE" = "YES";
+				"SWIFT_VERSION" = "5.0";
+			};
+			"name" = "Release";
+		};
+		"3D87D0973D39FA3860DD2BC3" = {
+			"isa" = "XCConfigurationList";
+			"buildConfigurations" = (
+				"A06D67BFB6E2C35896D0DED1",
+				"BCEE7239182F4A06F96EBAEC",
+			);
+			"defaultConfigurationIsVisible" = 0;
+			"defaultConfigurationName" = "Debug";
+		};
+		"A7B22B3BBBB5D821421D56D9" = {
+			"isa" = "XCBuildConfiguration";
+			"buildSettings" = {
+				"CLANG_CXX_LANGUAGE_STANDARD" = "c++17";
+				"CLANG_ENABLE_MODULES" = "YES";
+				"CODE_SIGN_STYLE" = "Manual";
+				"DEVELOPMENT_TEAM" = "9NND3237CS";
+				"CURRENT_PROJECT_VERSION" = "1";
+				"MARKETING_VERSION" = "0.1.0";
+				"GENERATE_INFOPLIST_FILE" = "YES";
+				"SWIFT_VERSION" = "5.0";
+				"SDKROOT" = "driverkit";
+				"SUPPORTED_PLATFORMS" = "driverkit";
+				"DRIVERKIT_DEPLOYMENT_TARGET" = "24.0";
+				"PRODUCT_BUNDLE_IDENTIFIER" = "com.tarekwasfy.h200.driver";
+				"PRODUCT_NAME" = "com.tarekwasfy.h200.driver";
+				"INFOPLIST_FILE" = "driverkit/H200Driver/Info.plist";
+				"CODE_SIGN_ENTITLEMENTS" = "driverkit/H200Driver.Development.entitlements";
+				"SKIP_INSTALL" = "YES";
+				"GCC_PREPROCESSOR_DEFINITIONS" = "$(inherited) unix=1";
+				"HEADER_SEARCH_PATHS" = "$(inherited) $(SRCROOT)/driverkit/compat $(SRCROOT)/src $(SRCROOT)";
+				"OTHER_LDFLAGS" = "$(inherited) -framework SCSIControllerDriverKit -framework PCIDriverKit";
+				"FRAMEWORK_SEARCH_PATHS" = "$(inherited) $(SDKROOT)/System/DriverKit/System/Library/Frameworks";
+			};
+			"name" = "Debug";
+		};
+		"C3891A42CD630DB02F801769" = {
+			"isa" = "XCBuildConfiguration";
+			"buildSettings" = {
+				"CLANG_CXX_LANGUAGE_STANDARD" = "c++17";
+				"CLANG_ENABLE_MODULES" = "YES";
+				"CODE_SIGN_STYLE" = "Manual";
+				"DEVELOPMENT_TEAM" = "9NND3237CS";
+				"CURRENT_PROJECT_VERSION" = "1";
+				"MARKETING_VERSION" = "0.1.0";
+				"GENERATE_INFOPLIST_FILE" = "YES";
+				"SWIFT_VERSION" = "5.0";
+				"SDKROOT" = "driverkit";
+				"SUPPORTED_PLATFORMS" = "driverkit";
+				"DRIVERKIT_DEPLOYMENT_TARGET" = "24.0";
+				"PRODUCT_BUNDLE_IDENTIFIER" = "com.tarekwasfy.h200.driver";
+				"PRODUCT_NAME" = "com.tarekwasfy.h200.driver";
+				"INFOPLIST_FILE" = "driverkit/H200Driver/Info.plist";
+				"CODE_SIGN_ENTITLEMENTS" = "driverkit/H200Driver.Development.entitlements";
+				"SKIP_INSTALL" = "YES";
+				"GCC_PREPROCESSOR_DEFINITIONS" = "$(inherited) unix=1";
+				"HEADER_SEARCH_PATHS" = "$(inherited) $(SRCROOT)/driverkit/compat $(SRCROOT)/src $(SRCROOT)";
+				"OTHER_LDFLAGS" = "$(inherited) -framework SCSIControllerDriverKit -framework PCIDriverKit";
+				"FRAMEWORK_SEARCH_PATHS" = "$(inherited) $(SDKROOT)/System/DriverKit/System/Library/Frameworks";
+			};
+			"name" = "Release";
+		};
+		"1064E2493675A4766A6CF3F1" = {
+			"isa" = "XCConfigurationList";
+			"buildConfigurations" = (
+				"A7B22B3BBBB5D821421D56D9",
+				"C3891A42CD630DB02F801769",
+			);
+			"defaultConfigurationIsVisible" = 0;
+			"defaultConfigurationName" = "Debug";
+		};
+		"B4DEF8217CADAE26D4DA633F" = {
+			"isa" = "PBXNativeTarget";
+			"buildConfigurationList" = "1064E2493675A4766A6CF3F1";
+			"buildPhases" = (
+				"BB617EED336DBE99F19BA634",
+				"D3BAD8E769676AC8824EF4B4",
+			);
+			"buildRules" = (
+			);
+			"dependencies" = (
+			);
+			"name" = "H200Driver";
+			"productName" = "com.tarekwasfy.h200.driver";
+			"productReference" = "0A392F6BB9699338C0A8309C";
+			"productType" = "com.apple.product-type.driver-extension";
+		};
+		"1B5CF0116626D3B0BC761F21" = {
+			"isa" = "XCBuildConfiguration";
+			"buildSettings" = {
+				"CLANG_CXX_LANGUAGE_STANDARD" = "c++17";
+				"CLANG_ENABLE_MODULES" = "YES";
+				"CODE_SIGN_STYLE" = "Manual";
+				"DEVELOPMENT_TEAM" = "9NND3237CS";
+				"CURRENT_PROJECT_VERSION" = "1";
+				"MARKETING_VERSION" = "0.1.0";
+				"GENERATE_INFOPLIST_FILE" = "YES";
+				"SWIFT_VERSION" = "5.0";
+				"SDKROOT" = "macosx";
+				"SUPPORTED_PLATFORMS" = "macosx";
+				"MACOSX_DEPLOYMENT_TARGET" = "15.0";
+				"PRODUCT_BUNDLE_IDENTIFIER" = "com.tarekwasfy.h200";
+				"PRODUCT_NAME" = "H200Host";
+				"CODE_SIGN_ENTITLEMENTS" = "driverkit/Host.entitlements";
+				"INFOPLIST_KEY_LSApplicationCategoryType" = "public.app-category.utilities";
+				"INFOPLIST_KEY_CFBundleDisplayName" = "H200Host";
+			};
+			"name" = "Debug";
+		};
+		"6AB219C1937CC17A229ECD1C" = {
+			"isa" = "XCBuildConfiguration";
+			"buildSettings" = {
+				"CLANG_CXX_LANGUAGE_STANDARD" = "c++17";
+				"CLANG_ENABLE_MODULES" = "YES";
+				"CODE_SIGN_STYLE" = "Manual";
+				"DEVELOPMENT_TEAM" = "9NND3237CS";
+				"CURRENT_PROJECT_VERSION" = "1";
+				"MARKETING_VERSION" = "0.1.0";
+				"GENERATE_INFOPLIST_FILE" = "YES";
+				"SWIFT_VERSION" = "5.0";
+				"SDKROOT" = "macosx";
+				"SUPPORTED_PLATFORMS" = "macosx";
+				"MACOSX_DEPLOYMENT_TARGET" = "15.0";
+				"PRODUCT_BUNDLE_IDENTIFIER" = "com.tarekwasfy.h200";
+				"PRODUCT_NAME" = "H200Host";
+				"CODE_SIGN_ENTITLEMENTS" = "driverkit/Host.entitlements";
+				"INFOPLIST_KEY_LSApplicationCategoryType" = "public.app-category.utilities";
+				"INFOPLIST_KEY_CFBundleDisplayName" = "H200Host";
+			};
+			"name" = "Release";
+		};
+		"AB643043C782407C5462EB00" = {
+			"isa" = "XCConfigurationList";
+			"buildConfigurations" = (
+				"1B5CF0116626D3B0BC761F21",
+				"6AB219C1937CC17A229ECD1C",
+			);
+			"defaultConfigurationIsVisible" = 0;
+			"defaultConfigurationName" = "Debug";
+		};
+		"8C29E21A6FF54CC336753091" = {
+			"isa" = "PBXContainerItemProxy";
+			"containerPortal" = "244210E48437B6556980A702";
+			"proxyType" = 1;
+			"remoteGlobalIDString" = "B4DEF8217CADAE26D4DA633F";
+			"remoteInfo" = "driver";
+		};
+		"0CA577FE36F4A516E157FC1D" = {
+			"isa" = "PBXTargetDependency";
+			"target" = "B4DEF8217CADAE26D4DA633F";
+			"targetProxy" = "8C29E21A6FF54CC336753091";
+		};
+		"4740AE6347B0172C01254FF5" = {
+			"isa" = "PBXNativeTarget";
+			"buildConfigurationList" = "AB643043C782407C5462EB00";
+			"buildPhases" = (
+				"512A67A79E198F6B8615197F",
+				"19A9D10ED8C3C6961BF8CF69",
+				"8A1EED22144C3F04485A69EE",
+			);
+			"buildRules" = (
+			);
+			"dependencies" = (
+				"0CA577FE36F4A516E157FC1D",
+			);
+			"name" = "H200Host";
+			"productName" = "H200Host";
+			"productReference" = "A172CEDCAE47474B615C54D5";
+			"productType" = "com.apple.product-type.application";
+		};
+		"0A3E27B8CA818264D75C8D81" = {
+			"isa" = "PBXGroup";
+			"children" = (
+				"0A392F6BB9699338C0A8309C",
+				"A172CEDCAE47474B615C54D5",
+			);
+			"sourceTree" = "<group>";
+			"name" = "Products";
+		};
+		"0D6E4079E36703EBD37C0072" = {
+			"isa" = "PBXGroup";
+			"children" = (
+				"EEFB725BDEE6B254D3B61FF4",
+				"A5B50343C8EDED95C0A971FF",
+				"EC59836F769F480E668475AD",
+				"A33603BF79F74B056172D43B",
+				"0A3E27B8CA818264D75C8D81",
+			);
+			"sourceTree" = "<group>";
+		};
+		"244210E48437B6556980A702" = {
+			"isa" = "PBXProject";
+			"attributes" = {
+				"LastUpgradeCheck" = "2650";
+			};
+			"buildConfigurationList" = "3D87D0973D39FA3860DD2BC3";
+			"compatibilityVersion" = "Xcode 14.0";
+			"developmentRegion" = "en";
+			"hasScannedForEncodings" = 0;
+			"knownRegions" = (
+				"en",
+				"Base",
+			);
+			"mainGroup" = "0D6E4079E36703EBD37C0072";
+			"productRefGroup" = "0A3E27B8CA818264D75C8D81";
+			"projectDirPath" = "";
+			"projectRoot" = "";
+			"targets" = (
+				"B4DEF8217CADAE26D4DA633F",
+				"4740AE6347B0172C01254FF5",
+			);
+		};
+	};
+	"rootObject" = "244210E48437B6556980A702";
+}

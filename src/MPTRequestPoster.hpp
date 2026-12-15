@@ -16,8 +16,8 @@ public:
 
     void post(const MPI2_REQUEST_DESCRIPTOR_UNION &descriptor) {
         const auto *bytes = reinterpret_cast<const volatile void *>(&descriptor);
-        const UInt32 low = OSReadLittleInt32(bytes, 0);
-        const UInt32 high = OSReadLittleInt32(bytes, 4);
+        const uint32_t low = OSReadLittleInt32(bytes, 0);
+        const uint32_t high = OSReadLittleInt32(bytes, 4);
         __sync_synchronize();
         registers_.write(MPI2_REQUEST_DESCRIPTOR_POST_LOW_OFFSET, low);
         registers_.write(MPI2_REQUEST_DESCRIPTOR_POST_HIGH_OFFSET, high);

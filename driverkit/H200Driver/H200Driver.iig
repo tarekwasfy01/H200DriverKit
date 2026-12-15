@@ -1,0 +1,44 @@
+#ifndef H200_DRIVER_IIG
+#define H200_DRIVER_IIG
+
+#include <DriverKit/IOInterruptDispatchSource.iig>
+#include <DriverKit/IOTimerDispatchSource.iig>
+#include <SCSIControllerDriverKit/IOUserSCSIParallelInterfaceController.iig>
+
+class H200Driver : public IOUserSCSIParallelInterfaceController
+{
+public:
+    virtual bool init() LOCALONLY override;
+    virtual void free() LOCALONLY override;
+    virtual kern_return_t Stop(IOService * provider) override;
+    virtual kern_return_t SetPowerState(uint32_t powerFlags) override;
+    virtual void InterruptOccurred(OSAction * action TARGET, uint64_t count, uint64_t time) TYPE(IOInterruptDispatchSource::InterruptOccurred);
+    virtual void TimerOccurred(OSAction * action TARGET, uint64_t time) TYPE(IOTimerDispatchSource::TimerOccurred);
+    virtual kern_return_t Start(IOService * provider) override;
+    virtual kern_return_t UserReportHBAHighestLogicalUnitNumber(uint64_t * value) override;
+    virtual kern_return_t UserDoesHBASupportSCSIParallelFeature(uint32_t value, bool * result) override;
+    virtual kern_return_t UserInitializeTargetForID(SCSITargetIdentifier targetID) override;
+    virtual kern_return_t UserDoesHBAPerformAutoSense(bool * result) override;
+    virtual kern_return_t UserDoesHBASupportMultiPathing(bool * result) override;
+    virtual kern_return_t UserAbortTaskRequest(uint64_t t, uint64_t l, uint64_t q, uint32_t * response) override;
+    virtual kern_return_t UserAbortTaskSetRequest(uint64_t t, uint64_t l, uint32_t * response) override;
+    virtual kern_return_t UserClearACARequest(uint64_t t, uint64_t l, uint32_t * response) override;
+    virtual kern_return_t UserClearTaskSetRequest(uint64_t t, uint64_t l, uint32_t * response) override;
+    virtual kern_return_t UserLogicalUnitResetRequest(uint64_t t, uint64_t l, uint32_t * response) override;
+    virtual kern_return_t UserTargetResetRequest(uint64_t t, uint32_t * response) override;
+    virtual kern_return_t UserReportInitiatorIdentifier(uint64_t * id) override;
+    virtual kern_return_t UserReportHighestSupportedDeviceID(uint64_t * id) override;
+    virtual kern_return_t UserReportMaximumTaskCount(uint32_t * count) override;
+    virtual kern_return_t UserDoesHBAPerformDeviceManagement(bool * result) override;
+    virtual kern_return_t UserInitializeController() override;
+    virtual kern_return_t UserStartController() override;
+    virtual kern_return_t UserProcessParallelTask(SCSIUserParallelTask request, uint32_t * response, OSAction * completion TYPE(ParallelTaskCompletion)) override;
+    virtual kern_return_t UserGetDMASpecification(uint64_t * maxTransferSize, uint32_t * alignment, uint8_t * numAddressBits, DMAOutputSegmentType * segmentType) override;
+    virtual kern_return_t UserMapHBAData(uint32_t * uniqueTaskID) override;
+    virtual kern_return_t UserMapBundledParallelTaskCommandAndResponseBuffers(IOBufferMemoryDescriptor * commands, IOBufferMemoryDescriptor * responses) override;
+    virtual void ParallelTaskCompletion(OSAction * action TARGET, SCSIUserParallelResponse response) override;
+    virtual void BundledParallelTaskCompletion(OSAction * action TARGET, const uint16_t slots[kMaxBundledParallelTasks], uint16_t count) override;
+    virtual void UserProcessBundledParallelTasks(const uint16_t slots[kMaxBundledParallelTasks], uint16_t count, OSAction * completion TYPE(BundledParallelTaskCompletion)) override;
+};
+
+#endif

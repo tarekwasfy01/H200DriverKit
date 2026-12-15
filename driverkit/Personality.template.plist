@@ -22,6 +22,14 @@
 			<string>0x00721000</string>
 			<key>IOPCISecondaryMatch</key>
 			<string>0x1f1c1028</string>
+			<key>H200EnableIOCFacts</key>
+			<false/>
+			<key>H200EnableControllerBringup</key>
+			<false/>
+			<key>H200Debug</key>
+			<false/>
+			<key>H200WritableSASAddress</key>
+			<string></string>
 		</dict>
 	</dict>
 </dict>

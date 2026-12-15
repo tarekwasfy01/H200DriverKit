@@ -19,6 +19,7 @@ class OSObject {};
 #include "MPTTaskManagementLease.hpp"
 #include "MPTTaskManagement.hpp"
 #include "SASDeviceDiscovery.hpp"
+#include "MPTControllerSession.hpp"
 
 class SimDma {
     uint8_t *base_ = nullptr;
@@ -38,6 +39,7 @@ public:
         memset(base_, 0, bytes_);
         return 0;
     }
+    void abandonForSafety() { release(); } // Simulation has no live DMA.
     void release() { free(base_); base_ = nullptr; bytes_ = 0; high_ = false; }
     void *virtualAddress() const { return base_; }
     uint64_t highAddress() const { return high_ ? 1 : 0; }
@@ -57,7 +59,7 @@ public:
 
 class SimIOC {
     SimDma &dma_;
-    MPTQueues<SimDma> &queues_;
+    MPTQueues<SimDma> *queues_;
     enum class Phase { idle, input, output, done } phase_ = Phase::idle;
     uint32_t state_ = MPI2_IOC_STATE_READY, status_ = 0, low_ = 0;
     unsigned expected_ = 0, outIndex_ = 0, producer_ = 0, replySlot_ = 0;
@@ -96,9 +98,9 @@ class SimIOC {
             MPI2_IOC_INIT_REQUEST request{};
             assert(input_.size() * 4 == sizeof(request));
             memcpy(&request, input_.data(), sizeof(request));
-            assert(request.SystemRequestFrameSize == queues_.requestFrameSizeWords());
-            assert(request.ReplyDescriptorPostQueueAddress.Low == queues_.postAddress());
-            assert(request.ReplyFreeQueueAddress.Low == queues_.freeAddress());
+            assert(request.SystemRequestFrameSize == queues_->requestFrameSizeWords());
+            assert(request.ReplyDescriptorPostQueueAddress.Low == queues_->postAddress());
+            assert(request.ReplyFreeQueueAddress.Low == queues_->freeAddress());
             MPI2_IOC_INIT_REPLY reply{};
             reply.MsgLength = sizeof(reply) / 4;
             reply.Function = corruptInit_ ? MPI2_FUNCTION_IOC_FACTS : MPI2_FUNCTION_IOC_INIT;
@@ -112,7 +114,7 @@ class SimIOC {
         status_ = MPI2_HIS_IOC2SYS_DB_STATUS;
     }
     void postDescriptor(uint8_t flags, uint16_t smid, uint32_t address = 0) {
-        auto *ring = reinterpret_cast<uint64_t *>(queues_.replyPostQueue());
+        auto *ring = reinterpret_cast<uint64_t *>(queues_->replyPostQueue());
         assert(ring[producer_] == UINT64_MAX);
         MPI2_REPLY_DESCRIPTORS_UNION descriptor{};
         descriptor.Default.ReplyFlags = flags;
@@ -120,22 +122,22 @@ class SimIOC {
         if (flags == MPI2_RPY_DESCRIPT_FLAGS_ADDRESS_REPLY)
             descriptor.AddressReply.ReplyFrameAddress = address;
         memcpy(&ring[producer_], &descriptor, sizeof(descriptor));
-        producer_ = (producer_ + 1) % queues_.postQueueDepth();
+        producer_ = (producer_ + 1) % queues_->postQueueDepth();
     }
     template<class T> void addressReply(uint16_t smid, const T &reply) {
-        auto *freeRing = static_cast<uint32_t *>(dma_.resolve(queues_.freeAddress(),
-            queues_.freeQueueDepth() * sizeof(uint32_t)));
-        assert(freeRing && sizeof(T) <= queues_.replyFrameSizeBytes());
+        auto *freeRing = static_cast<uint32_t *>(dma_.resolve(queues_->freeAddress(),
+            queues_->freeQueueDepth() * sizeof(uint32_t)));
+        assert(freeRing && sizeof(T) <= queues_->replyFrameSizeBytes());
         uint32_t address = freeRing[replySlot_];
-        replySlot_ = (replySlot_ + 1) % queues_.freeQueueDepth();
-        auto *frame = dma_.resolve(address, queues_.replyFrameSizeBytes());
+        replySlot_ = (replySlot_ + 1) % queues_->freeQueueDepth();
+        auto *frame = dma_.resolve(address, queues_->replyFrameSizeBytes());
         assert(frame);
-        memset(frame, 0, queues_.replyFrameSizeBytes());
+        memset(frame, 0, queues_->replyFrameSizeBytes());
         memcpy(frame, &reply, sizeof(reply));
         postDescriptor(MPI2_RPY_DESCRIPT_FLAGS_ADDRESS_REPLY, smid, address);
     }
     void config(uint16_t smid) {
-        auto *request = reinterpret_cast<MPI2_CONFIG_REQUEST *>(queues_.requestFrame(smid));
+        auto *request = reinterpret_cast<MPI2_CONFIG_REQUEST *>(queues_->requestFrame(smid));
         assert(request && request->ExtPageType == MPI2_CONFIG_EXTPAGETYPE_SAS_DEVICE);
         MPI2_CONFIG_REPLY reply{};
         reply.MsgLength = sizeof(reply) / 4;
@@ -180,7 +182,7 @@ class SimIOC {
     void management(uint16_t smid, uint8_t function) {
         if (function == MPI2_FUNCTION_SCSI_TASK_MGMT) {
             assert((low_ & 0xff) == MPI2_REQ_DESCRIPT_FLAGS_HIGH_PRIORITY);
-            auto *request = reinterpret_cast<MPI2_SCSI_TASK_MANAGE_REQUEST *>(queues_.requestFrame(smid));
+            auto *request = reinterpret_cast<MPI2_SCSI_TASK_MANAGE_REQUEST *>(queues_->requestFrame(smid));
             MPI2_SCSI_TASK_MANAGE_REPLY reply{};
             reply.MsgLength = sizeof(reply) / 4;
             reply.Function = function;
@@ -228,7 +230,7 @@ class SimIOC {
             event.data.ReasonCode = MPI2_EVENT_SAS_DISC_RC_COMPLETED;
             addressReply(0, event);
         } else if (function == MPI2_FUNCTION_EVENT_ACK) {
-            auto *request = reinterpret_cast<MPI2_EVENT_ACK_REQUEST *>(queues_.requestFrame(smid));
+            auto *request = reinterpret_cast<MPI2_EVENT_ACK_REQUEST *>(queues_->requestFrame(smid));
             assert(request->Event == MPI2_EVENT_SAS_DISCOVERY && request->EventContext == 42);
             MPI2_EVENT_ACK_REPLY reply{};
             reply.MsgLength = sizeof(reply) / 4;
@@ -238,7 +240,7 @@ class SimIOC {
         } else assert(false);
     }
     void scsi(uint16_t smid) {
-        auto *request = queues_.requestFrame(smid);
+        auto *request = queues_->requestFrame(smid);
         assert(request && request->Function == MPI2_FUNCTION_SCSI_IO_REQUEST);
         if (holdNextScsi_) {
             assert(!heldSMID_);
@@ -297,7 +299,23 @@ class SimIOC {
         postDescriptor(MPI2_RPY_DESCRIPT_FLAGS_SCSI_IO_SUCCESS, smid);
     }
 public:
-    SimIOC(SimDma &dma, MPTQueues<SimDma> &queues) : dma_(dma), queues_(queues) {}
+    SimIOC(SimDma &dma, MPTQueues<SimDma> &queues) : dma_(dma), queues_(&queues) {}
+    void bindQueues(MPTQueues<SimDma> &queues) { queues_ = &queues; }
+    void emitDiscoveryEvent() {
+        struct Event {
+            uint8_t header[offsetof(MPI2_EVENT_NOTIFICATION_REPLY, EventData)];
+            MPI2_EVENT_DATA_SAS_DISCOVERY data;
+        } event{};
+        auto *header = reinterpret_cast<MPI2_EVENT_NOTIFICATION_REPLY *>(&event);
+        header->MsgLength = sizeof(event) / 4;
+        header->Function = MPI2_FUNCTION_EVENT_NOTIFICATION;
+        header->EventDataLength = sizeof(event.data) / 4;
+        header->Event = MPI2_EVENT_SAS_DISCOVERY;
+        header->EventContext = 42;
+        header->AckRequired = MPI2_EVENT_NOTIFICATION_ACK_REQUIRED;
+        event.data.ReasonCode = MPI2_EVENT_SAS_DISC_RC_COMPLETED;
+        addressReply(0, event);
+    }
     void dropNextRequest() { dropNext_ = true; }
     void failNextScsi() { failScsi_ = true; }
     void failNextAck() { failAck_ = true; }
@@ -352,7 +370,7 @@ public:
         if (offset == MPI2_REQUEST_DESCRIPTOR_POST_HIGH_OFFSET) {
             if (dropNext_) { dropNext_ = false; return; }
             uint16_t smid = static_cast<uint16_t>(low_ >> 16);
-            auto *frame = queues_.requestFrame(smid);
+            auto *frame = queues_->requestFrame(smid);
             assert(frame);
             if (frame->Function == MPI2_FUNCTION_CONFIG) config(smid);
             else if (frame->Function == MPI2_FUNCTION_SCSI_IO_REQUEST) scsi(smid);
@@ -367,6 +385,38 @@ public:
 
 struct Segment { uint64_t fIOVMAddr; uint64_t fLength; };
 int main() {
+    {
+        SimDma dma;
+        MPTQueues<SimDma> initialQueues(dma);
+        SimIOC ioc(dma, initialQueues);
+        MPTControllerSession<SimIOC, SimDma> session(ioc, dma);
+        ioc.bindQueues(session.queues());
+        assert(session.start() == MPTSessionResult::success);
+        assert(session.running() && session.targets()[1].eligibleSCSITarget());
+        unsigned eventCount = 0;
+        session.config().setEventCallback([](const MPI2_EVENT_NOTIFICATION_REPLY *, void *context) {
+            ++*static_cast<unsigned *>(context);
+        }, &eventCount);
+        ioc.emitDiscoveryEvent();
+        auto event = session.replies().pop();
+        assert(session.config().isAsyncReply(event));
+        assert(session.config().consumeAsyncReply(event) && eventCount == 1);
+        assert(!session.config().idleForPolledConfig());
+        auto ack = session.replies().pop();
+        assert(session.config().isAsyncReply(ack));
+        assert(session.config().consumeAsyncReply(ack));
+        assert(session.config().idleForPolledConfig());
+        assert(session.refreshTopologyAfterDrain());
+        assert(session.targets()[1].eligibleSCSITarget());
+        puts("PASS asynchronous event, ACK and topology refresh");
+        assert(session.start() == MPTSessionResult::alreadyStarted);
+        assert(session.stopAfterQuiesce() && !session.running());
+        assert(!dma.virtualAddress());
+        assert(session.start() == MPTSessionResult::success);
+        assert(session.stopAfterQuiesce());
+        puts("PASS shared controller session startup, discovery, stop and restart");
+    }
+
     MPTTaskManagementLease lease;
     assert(lease.begin() && !lease.begin());
     lease.abandonPending();

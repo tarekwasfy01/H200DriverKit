@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Sign a built development bundle using explicitly supplied local profiles."""
+import argparse
+import fnmatch
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+DRIVER_ID = "com.tarekwasfy.h200.driver"
+HOST_ID = "com.tarekwasfy.h200"
+
+
+def run(*args, capture=False):
+    return subprocess.run(args, check=True, stdout=subprocess.PIPE if capture else None,
+                          stderr=subprocess.PIPE if capture else None).stdout
+
+
+def permitted(required, granted):
+    if isinstance(required, dict):
+        return isinstance(granted, dict) and all(
+            k in granted and permitted(v, granted[k]) for k, v in required.items())
+    if isinstance(required, list):
+        return isinstance(granted, list) and all(
+            any(permitted(item, candidate) for candidate in granted) for item in required)
+    if isinstance(required, str) and isinstance(granted, str):
+        return fnmatch.fnmatchcase(required, granted)
+    return type(required) is type(granted) and required == granted
+
+
+def prepare(profile_path, template_path, bundle_id):
+    # Decode the signed payload locally. macOS validates Apple trust at activation.
+    profile = plistlib.loads(run("/usr/bin/openssl", "smime", "-verify", "-noverify",
+                                  "-inform", "DER", "-in", str(profile_path), capture=True))
+    import datetime
+    expiry = profile.get("ExpirationDate")
+    if not expiry or expiry.replace(tzinfo=datetime.timezone.utc) <= datetime.datetime.now(datetime.timezone.utc):
+        raise ValueError("Provisioning profile expired or missing expiration")
+    teams = profile.get("TeamIdentifier", [])
+    if len(teams) != 1:
+        raise ValueError("Expected one team in each profile")
+    team = teams[0]
+    grants = profile.get("Entitlements", {})
+    app_key = next((k for k in ("com.apple.application-identifier", "application-identifier")
+                    if k in grants), None)
+    if not app_key or not permitted(team + "." + bundle_id, grants[app_key]):
+        raise ValueError("Profile does not authorize the requested bundle ID")
+    entitlements = plistlib.loads(template_path.read_bytes())
+    for key, value in entitlements.items():
+        if key not in grants or not permitted(value, grants[key]):
+            raise ValueError("Profile does not authorize a required entitlement: " + key)
+    entitlements[app_key] = team + "." + bundle_id
+    if "com.apple.developer.team-identifier" in grants:
+        if grants["com.apple.developer.team-identifier"] != team:
+            raise ValueError("Inconsistent team identifier")
+        entitlements["com.apple.developer.team-identifier"] = team
+    if grants.get("get-task-allow") is True:
+        entitlements["get-task-allow"] = True
+    return team, entitlements
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--identity", required=True, help="Local codesign identity name or SHA-1")
+    parser.add_argument("--driver-profile", required=True, type=Path)
+    parser.add_argument("--host-profile", required=True, type=Path)
+    parser.add_argument("--app", type=Path, default=ROOT / "build/driverkit/H200Host.app")
+    parser.add_argument("--output", type=Path, default=ROOT / "build/signed/H200Host.app")
+    args = parser.parse_args()
+    if args.output.exists() or args.output.is_symlink():
+        parser.error("Output already exists; choose a fresh output path")
+    if not (args.app / "Contents/MacOS/H200Host").is_file():
+        parser.error("Build the host app first")
+    dt, de = prepare(args.driver_profile, ROOT / "driverkit/H200Driver.Development.entitlements", DRIVER_ID)
+    ht, he = prepare(args.host_profile, ROOT / "driverkit/Host.entitlements", HOST_ID)
+    if dt != ht:
+        parser.error("Host and driver profiles must belong to the same team")
+    identities = run("/usr/bin/security", "find-identity", "-v", "-p", "codesigning", capture=True)
+    if b"0 valid identities found" in identities:
+        parser.error("No valid local code-signing identity is available")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as temp:
+        staging = Path(temp) / "H200Host.app"
+        shutil.copytree(args.app, staging)
+        driver = staging / "Contents/Library/SystemExtensions" / (DRIVER_ID + ".dext")
+        if not driver.is_dir():
+            raise ValueError("Driver extension missing")
+        shutil.copyfile(args.driver_profile, driver / "Contents/embedded.provisionprofile")
+        shutil.copyfile(args.host_profile, staging / "Contents/embedded.provisionprofile")
+        for name, bundle, ent in (("driver", driver, de), ("host", staging, he)):
+            path = Path(temp) / (name + ".plist")
+            path.write_bytes(plistlib.dumps(ent))
+            run("/usr/bin/codesign", "--force", "--sign", args.identity, "--timestamp=none",
+                "--options", "runtime", "--entitlements", str(path), str(bundle))
+            run("/usr/bin/codesign", "--verify", "--strict", str(bundle))
+        os.rename(staging, args.output)
+    print("Signed development app:", args.output)
+    print("No extension was installed or activated.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print("Signing failed:", type(error).__name__, str(error))
+        raise SystemExit(1)

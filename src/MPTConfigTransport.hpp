@@ -118,6 +118,39 @@ public:
         return false;
     }
 
+    // Consume asynchronous event and ACK replies on the same serialized
+    // consumer used by the SCSI completion path. Never pass a normal SCSI
+    // reply here. The caller has already advanced the post host index.
+    bool idleForPolledConfig() const {
+        return !poisoned_ && !eventAckInFlight_ && pendingAcks_.empty();
+    }
+
+    bool isAsyncReply(const MPTReply &reply) const {
+        return reply.kind == MPTReplyKind::addressReply && reply.frame &&
+            (reply.smid == 0 || (reply.smid == reservedSMID_ && eventAckInFlight_));
+    }
+
+    bool consumeAsyncReply(const MPTReply &reply) {
+        if (!isAsyncReply(reply) || poisoned_) return false;
+        if (reply.smid == 0) {
+            processEvent(reply);
+        } else {
+            if (queues_.replyFrameSizeBytes() < sizeof(MPI2_EVENT_ACK_REPLY)) {
+                poisoned_ = true;
+                return false;
+            }
+            MPI2_EVENT_ACK_REPLY ack{};
+            memcpy(&ack, reply.frame, sizeof(ack));
+            if (!MPTEventAckReplyIsSuccess(&ack, queues_.replyFrameSizeBytes()))
+                poisoned_ = true;
+            eventAckInFlight_ = false;
+        }
+        if (!replies_.recycle(reply)) poisoned_ = true;
+        else registers_.write(MPI2_REPLY_FREE_HOST_INDEX_OFFSET, queues_.freeQueueIndex());
+        postPendingEventAck();
+        return !poisoned_;
+    }
+
     bool readExtendedPage(uint8_t pageType, uint8_t pageVersion,
                           uint32_t pageAddress, void *output,
                           size_t outputCapacity) {

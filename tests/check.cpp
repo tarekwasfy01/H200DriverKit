@@ -17,6 +17,7 @@
 #include "MPTConfigResult.hpp"
 #include "SASDeviceDiscovery.hpp"
 #include "SASDeviceTargetMap.hpp"
+#include "MPTWriteAuthorization.hpp"
 
 // The fake emits one reply halfword per acknowledgement, as the IOC does.
 struct FakeIOC {
@@ -223,6 +224,18 @@ int main() {
     assert(duplicateScan.append(sasRecord(40, 0x5000000000000004ULL)));
     assert(duplicateScan.append(sasRecord(41, 0x5000000000000004ULL)));
     assert(!SASDeviceTargetMap::rebuild(mapped, duplicateScan, remapped));
+    bool usedIDs[128]{};
+    usedIDs[1] = usedIDs[2] = usedIDs[3] = true;
+    SASDeviceList newScan;
+    assert(newScan.append(sasRecord(50, 0x5000000000000009ULL)));
+    assert(SASDeviceTargetMap::rebuild(mapped, newScan, remapped, usedIDs));
+    assert(!remapped[1].eligibleSCSITarget() && remapped[4].handle == 50);
+    for (unsigned target = 1; target < 128; ++target) usedIDs[target] = true;
+    assert(!SASDeviceTargetMap::rebuild(mapped, newScan, remapped, usedIDs));
+    assert(MPTParseWritableSASAddress("5000abcdef123456", 16) == 0x5000abcdef123456ULL);
+    assert(!MPTParseWritableSASAddress("5000abcdef12345z", 16));
+    assert(!MPTParseWritableSASAddress("5000abcdef123456", 15));
+    assert(!MPTParseWritableSASAddress("0000000000000000", 16));
     SASDeviceList fullTargetList;
     for (unsigned target = 0; target < kSASMaximumTargets; ++target) {
         assert(fullTargetList.append(sasRecord(static_cast<uint16_t>(target + 1),

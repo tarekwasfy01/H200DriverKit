@@ -1,27 +1,99 @@
 # H200 DriverKit
 
-Experimental macOS storage driver project for the Dell H200 / LSI SAS2008 in IT mode (PCI 1000:0072).
+Experimenteller macOS-DriverKit-Treiber für Dell H200 im IT-Modus
+(PCI `1000:0072`, Subsystem `1028:1f1c`). Der DEXT verwendet den gemeinsamen
+MPI2/SCSI-Kern aus `src/`. Die ältere KEXT-Implementierung bleibt im Repository
+für Vergleiche erhalten.
 
-**Status:** The existing implementation is an experimental kernel-extension prototype with offline protocol simulations. The `driverkit/` directory contains DriverKit entitlement and personality templates. A functional DEXT has not yet been implemented or hardware-validated. Do not install on systems with important data.
+**Status:** Der native x86_64-DEXT und die Host-App lassen sich ohne Signatur
+bauen. Offline-Simulationen prüfen das Protokoll. Die DEXT wurde bisher weder
+aktiviert noch am H200 validiert. Ein Hardwaretest kann angeschlossene
+Laufwerke unterbrechen. Vor Tests keine wichtigen oder eingebundenen
+Systemlaufwerke am H200 betreiben.
 
-## Layout
+## Build und Prüfung
 
-- `src/` — C++ sources and headers — MPI2, SCSI and controller logic
-- `driverkit/` — DriverKit development configuration templates
-- `vendor/mpi2/` — BSD-licensed MPI2 headers
-- `tests/` — offline checks and simulations
-- `docs/` — design notes and test documentation
-- `licenses/` — upstream license texts and attribution index
-- `NOTICE` — upstream attribution and license notices
+```sh
+./tests/verify-offline.command
+./tools/verify-driverkit.command
+./tools/build-driverkit.sh --bringup --debug
+```
 
-## Offline checks
+Der letzte Befehl erzeugt ein **unsigniertes** Entwicklungsbundle unter
+`build/driverkit/H200Host.app`. Er installiert oder aktiviert nichts.
+Ohne Optionen bleibt die Controller-Initialisierung deaktiviert.
+`--probe` erlaubt ausschließlich das Lesen von IOC Facts, `--bringup`
+aktiviert Initialisierung und SCSI, `--debug` ergänzt Diagnosemetadaten.
+Die Optionen beeinflussen nur das erzeugte Bundle.
 
-On macOS with Xcode command-line tools installed, run `./tests/verify-offline.command`. This compiles and runs offline tests without loading a driver or accessing hardware.
+## Implementierung und Grenzen
 
-The experimental KEXT build is available through `./build.sh`. Building does not install or activate it. See `docs/DRIVER-STATUS.md` and `docs/FIRST-HARDWARE-TEST.md` for limitations and precautions.
+- PCI-Matching, BAR-Zugriff, DMA, MSI, IOC-Initialisierung, Discovery und
+  SCSI-Completion sind im DriverKit-Adapter verdrahtet.
+- Task Management, Watchdog, Event-ACK und Topologieabgleich sind vorhanden.
+  Bei Fehlern wird I/O gestoppt und ein bestätigter IOC-Reset vor Freigabe
+  von DMA verlangt. Ein fehlgeschlagener Reset hält Speicher zurück.
+- Entfernte Target-IDs werden während derselben Sitzung nicht neu vergeben.
+  Bei ausgeschöpften IDs stoppt der Treiber die Verarbeitung.
+- Nach einer Power-Transition stoppt der Treiber. Automatische
+  Wiederaufnahme nach Sleep/Wake ist noch nicht implementiert.
+- Schreibende und unbekannte CDBs sind standardmäßig gesperrt. Eine einzelne
+  SAS-Adresse lässt sich über `H200WritableSASAddress` in der Personality
+  freigeben. Nur eine ausdrücklich identifizierte entbehrliche Testplatte
+  eintragen. Das ist keine Garantie gegen Firmware- oder Gerätefehler.
+- Laufzeitverhalten, Signing, Aktivierung, DMA-Kohärenz und echte
+  Hotplug-/Recovery-Abläufe bleiben auf Hardware zu prüfen.
 
-## License
+## Entwicklungssignatur
 
-BSD 2-Clause. See `LICENSE` and `NOTICE` for copyright and third-party notices.
+Für die Signatur werden ein gültiges lokales Code-Signing-Zertifikat sowie
+passende DriverKit- und Host-Development-Profile benötigt. Die Profile und
+privaten Schlüssel gehören nicht ins Repository.
 
-Upstream license texts are collected in [licenses/](licenses/README.md).
+```sh
+./tools/sign-development.py --identity "NAME DER SIGNIERIDENTITÄT" \
+  --driver-profile /pfad/zum/driver.provisionprofile \
+  --host-profile /pfad/zum/host.provisionprofile
+```
+
+Die Ausgabe liegt unter `build/signed/H200Host.app`. Das Skript prüft
+Profilzuordnung und erforderliche Entitlements, signiert verschachtelt und
+verifiziert die Signaturen. Apple prüft die tatsächliche Berechtigung bei
+der Aktivierung. Die Host-App bietet eine manuelle Aktivierung und
+Deaktivierung. Eine Development-Signatur erlaubt keine allgemeine Verteilung.
+
+## Diagnose
+
+```sh
+./tools/collect-boot-logs.py
+```
+
+Der Sammler exportiert H200-Meldungen der ersten zehn Minuten nach dem Start lokal nach
+`~/Library/Logs/H200DriverKit` und behält höchstens zehn Dateien für bis
+zu 30 Tage. Der Treiberschalter `H200Debug` ergänzt Metadaten ohne
+SCSI-Datenpuffer. Die System-Logaufbewahrung und Zugriffsrechte können
+Einträge begrenzen. Mit `--full-boot` kann die gesamte Sitzung abgefragt
+werden. Die Abfrage kann bei großen Logarchiven das Zeitlimit erreichen.
+
+Für eine Sammlung bei jeder Benutzeranmeldung lässt sich der LaunchAgent
+optional installieren und wieder entfernen.
+
+```sh
+./tools/install-boot-logger.py install
+./tools/install-boot-logger.py remove
+```
+
+Die Installation wurde beim Build nicht vorgenommen. Vor dem Verschieben des
+Checkouts den Agent entfernen und am neuen Ort erneut installieren.
+
+## Struktur und Lizenzen
+
+- `src/` – gemeinsamer Protokollkern und älterer KEXT-Adapter
+- `driverkit/` – DEXT, Host-App, Entitlements und Kompatibilitätsheader
+- `H200DriverKit.xcodeproj/` – Xcode-Projekt
+- `tests/` – Offline-Simulationen und Prüfungen
+- `vendor/mpi2/` – MPI2-Header
+- `licenses/`, `NOTICE`, `LICENSE` – Upstream-Hinweise und BSD-2-Clause
+
+Die älteren KEXT-Dokumente unter `docs/` beschreiben den separaten
+KEXT-Prototyp und dessen Testverfahren.

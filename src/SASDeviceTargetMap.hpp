@@ -24,7 +24,7 @@ class SASDeviceTargetMap {
 public:
     static bool rebuild(const SASDeviceRecord current[128],
                         const SASDeviceList &discovered,
-                        SASDeviceRecord output[128]) {
+                        SASDeviceRecord output[128], const bool *retiredOrUsed = nullptr) {
         if (!current || !output || discovered.count > kSASMaximumTargets) return false;
         memset(output, 0, sizeof(SASDeviceRecord) * 128);
         bool assigned[128]{};
@@ -51,7 +51,8 @@ public:
             if (assigned[index]) continue;
             unsigned target = kSASFirstTargetIdentifier;
             while (target <= kSASHighestTargetIdentifier &&
-                   output[target].eligibleSCSITarget()) ++target;
+                   (output[target].eligibleSCSITarget() ||
+                    (retiredOrUsed && retiredOrUsed[target]))) ++target;
             if (target > kSASHighestTargetIdentifier) return false;
             output[target] = discovered.records[index];
         }
