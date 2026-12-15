@@ -9,6 +9,6 @@ headers=(IOCFacts.hpp IOCInit.hpp IOCReset.hpp MPIHandshake.hpp MPTCommandSlots.
     SASDeviceDiscovery.hpp SASDeviceTargetMap.hpp)
 for header in "${headers[@]}"; do
     printf '#include "%s"\n' "$header" | xcrun clang++ -std=c++17 -Dunix \
-        -Wall -Wextra -Werror -I. -Itest-assets/simulation -x c++ -fsyntax-only -
+        -Wall -Wextra -Werror -I. -Isrc -Itests/simulation -x c++ -fsyntax-only -
 done
 echo "PASS ${#headers[@]} standalone protocol headers"

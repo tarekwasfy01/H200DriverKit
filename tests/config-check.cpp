@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// Build with -Itest-assets/simulation for the user-space IOSleep shim.
+// Build with -Itests/simulation for the user-space IOSleep shim.
 #include <cassert>
 #include <cstdio>
 #include <cstring>
