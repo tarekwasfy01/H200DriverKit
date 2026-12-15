@@ -5,9 +5,11 @@ Experimenteller macOS-DriverKit-Treiber für Dell H200 im IT-Modus
 MPI2/SCSI-Kern aus `src/`. Die ältere KEXT-Implementierung bleibt im Repository
 für Vergleiche erhalten.
 
-**Status:** Der native x86_64-DEXT und die Host-App lassen sich ohne Signatur
-bauen. Offline-Simulationen prüfen das Protokoll. Die DEXT wurde bisher weder
-aktiviert noch am H200 validiert. Ein Hardwaretest kann angeschlossene
+**Status:** Der native x86_64-DEXT und die Host-App lassen sich bauen und lokal
+signieren. Offline-Simulationen prüfen das Protokoll. Auf dem getesteten
+Hackintosh wurde die Erweiterung aktiviert, der PCI-Zugriff jedoch vor dem
+Treiberstart mit `provider entitlements check failed` abgewiesen. Der H200
+wurde noch nicht erfolgreich initialisiert. Ein Hardwaretest kann angeschlossene
 Laufwerke unterbrechen. Vor Tests keine wichtigen oder eingebundenen
 Systemlaufwerke am H200 betreiben.
 
@@ -117,3 +119,23 @@ Checkouts den Agent entfernen und am neuen Ort erneut installieren.
 
 Die älteren KEXT-Dokumente unter `docs/` beschreiben den separaten
 KEXT-Prototyp und dessen Testverfahren.
+
+## PCI-Freigabe auf dem getesteten System
+
+Version 0.4.0 begrenzt das PCI-Entitlement auf `1000:0072`. Beim Start meldete
+macOS weiterhin `provider entitlements check failed`. Der H200 besitzt in
+IORegistry eine `built-in`-Property mit dem Wert `00`. Die veröffentlichte
+[Apple-Implementierung von IOPCIDevice](https://github.com/apple-oss-distributions/IOPCIFamily/blob/main/IOPCIDevice.cpp)
+prüft an dieser Stelle auf die Existenz der Property und verlangt zusätzlich
+`com.apple.developer.driverkit.builtin`. Das lokale Profil enthält diese
+Freigabe nicht. Ob Apple sie für dieses Projekt erteilen kann, muss Apple
+bestätigen. Der veröffentlichte Quellstand muss dem installierten Kernel nicht
+vollständig entsprechen. Die EFI blieb unverändert. Die aktivierte Erweiterung
+lief nach der PCI-Ablehnung nicht. Ihre Deaktivierung erforderte eine weitere
+macOS-Autorisierung und wurde nicht abgeschlossen.
+
+Eine lesende Zusammenfassung ohne Seriennummern oder rohe Systemlogs liefert
+`./tools/diagnose-h200.py`. Für eine Anfrage bei Apple eignen sich die PCI-ID,
+Subsystem-ID, die `built-in`-Eigenschaft und die genannte Fehlermeldung. Die
+Anfrage sollte klären, ob eine passende DriverKit-Builtin-Freigabe für diese
+Hardware erhältlich ist.

@@ -11,5 +11,6 @@ compiler=(xcrun clang++ -std=c++17 -Dunix -Wall -Wextra -Werror -fsanitize=addre
 ./tests/fuzz-protocol.command
 ./tests/smoke-controller.command
 /usr/bin/python3 tests/simulation/check-volume-guard.py
+/usr/bin/python3 -B tests/check-signing-policy.py
 /usr/bin/plutil -lint Info.plist
 echo "Offline checks passed."

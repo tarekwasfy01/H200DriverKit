@@ -5,6 +5,7 @@ import fnmatch
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -29,6 +30,27 @@ def permitted(required, granted):
     if isinstance(required, str) and isinstance(granted, str):
         return fnmatch.fnmatchcase(required, granted)
     return type(required) is type(granted) and required == granted
+
+
+def pci_match_is_subset(required, granted):
+    # DriverKit development profiles may grant a masked PCI match. A signed
+    # match may only constrain additional bits of that grant.
+    pattern = r"0x([0-9a-fA-F]{8})(?:&0x([0-9a-fA-F]{8}))?"
+    def decode(value):
+        match = re.fullmatch(pattern, value) if isinstance(value, str) else None
+        return (int(match[1], 16), int(match[2], 16) if match[2] else 0xffffffff) if match else None
+    r, g = decode(required), decode(granted)
+    return bool(r and g and (r[1] & g[1]) == g[1] and (r[0] & g[1]) == (g[0] & g[1]))
+
+
+def entitlement_permitted(key, required, granted):
+    if key == "com.apple.developer.driverkit.transport.pci":
+        return isinstance(required, list) and isinstance(granted, list) and all(
+            isinstance(item, dict) and any(
+                isinstance(grant, dict) and set(item) == set(grant) == {"IOPCIPrimaryMatch"}
+                and pci_match_is_subset(item["IOPCIPrimaryMatch"], grant["IOPCIPrimaryMatch"])
+                for grant in granted) for item in required)
+    return permitted(required, granted)
 
 
 def profile_payload(profile_path):
@@ -63,7 +85,7 @@ def prepare(profile_path, template_path, bundle_id):
         raise ValueError("Profile does not authorize the requested bundle ID")
     entitlements = plistlib.loads(template_path.read_bytes())
     for key, value in entitlements.items():
-        if key not in grants or not permitted(value, grants[key]):
+        if key not in grants or not entitlement_permitted(key, value, grants[key]):
             raise ValueError("Profile does not authorize a required entitlement: " + key)
     entitlements[app_key] = team + "." + bundle_id
     if "com.apple.developer.team-identifier" in grants:
