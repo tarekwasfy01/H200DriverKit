@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#pragma once
+
+#include <IOKit/IOLib.h>
+#include <libkern/OSByteOrder.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+#include "MPTCommandSlots.hpp"
+#include "MPTQueues.hpp"
+#include "MPTReplyQueue.hpp"
+#include "MPTRequestPoster.hpp"
+#include "MPTEventPolicy.hpp"
+#include "MPTConfigResult.hpp"
+#include "vendor/mpi2/mpi2_cnfg.h"
+
+// Polled MPI CONFIG transport for startup and SAS topology refresh. Runtime
+// callers must serialize access, stop SCSI submission, and prevent a concurrent
+// interrupt consumer; command DMA is retained after any timeout.
+template <typename Registers, typename QueueStorage>
+class MPTConfigTransport {
+public:
+    using EventCallback = void (*)(const MPI2_EVENT_NOTIFICATION_REPLY *, void *);
+    MPTConfigTransport(Registers &registers, QueueStorage &queues,
+                       MPTCommandSlots &slots,
+                       MPTReplyQueue<QueueStorage> &replies,
+                       MPTRequestPoster<Registers> &poster,
+                       uint16_t &reservedSMID)
+        : registers_(registers), queues_(queues), slots_(slots),
+          replies_(replies), poster_(poster), reservedSMID_(reservedSMID) {}
+
+    void setEventCallback(EventCallback callback, void *context) {
+        eventCallback_ = callback;
+        eventContext_ = context;
+    }
+
+    // Call only after a confirmed IOC Message Unit Reset. The old IOC can no
+    // longer own the request slot or any event-ACK state at this point.
+    void resetAfterConfirmedIOCReset() {
+        replies_.resetAfterConfirmedIOCReset();
+        lastSMID_ = 0;
+        poisoned_ = false;
+        pendingAcks_.reset();
+        eventAckInFlight_ = false;
+        discoveryComplete_ = false;
+    }
+
+    bool enableSASDiscovery() {
+        MPI2_EVENT_NOTIFICATION_REQUEST events{};
+        events.Function = MPI2_FUNCTION_EVENT_NOTIFICATION;
+        uint32_t mask[MPI2_EVENT_NOTIFY_EVENTMASK_WORDS]{};
+        MPTBuildSASDiscoveryEventMask(mask);
+        for (unsigned i = 0; i < MPI2_EVENT_NOTIFY_EVENTMASK_WORDS; ++i)
+            events.EventMasks[i] = OSSwapHostToLittleInt32(mask[i]);
+        MPI2_EVENT_NOTIFICATION_REPLY eventReply{};
+        if (!executeBytes(&events, sizeof(events), &eventReply, sizeof(eventReply),
+                          MPI2_FUNCTION_EVENT_NOTIFICATION)) return false;
+        if ((OSSwapLittleToHostInt16(eventReply.IOCStatus) & MPI2_IOCSTATUS_MASK) !=
+            MPI2_IOCSTATUS_SUCCESS) return false;
+
+        MPI2_PORT_ENABLE_REQUEST port{};
+        port.Function = MPI2_FUNCTION_PORT_ENABLE;
+        MPI2_PORT_ENABLE_REPLY portReply{};
+        return executeBytes(&port, sizeof(port), &portReply, sizeof(portReply),
+                            MPI2_FUNCTION_PORT_ENABLE) &&
+            (OSSwapLittleToHostInt16(portReply.IOCStatus) & MPI2_IOCSTATUS_MASK) ==
+                MPI2_IOCSTATUS_SUCCESS && !poisoned_;
+    }
+
+    bool waitForDiscovery(unsigned timeoutMs) {
+        for (unsigned elapsed = 0; elapsed < timeoutMs; ++elapsed) {
+            if (MPTDiscoveryAndAcksDrained(discoveryComplete_, eventAckInFlight_,
+                                           pendingAcks_.count()))
+                return true;
+            MPTReply completion = replies_.pop();
+            if (completion.kind == MPTReplyKind::empty) {
+                IOSleep(1);
+                continue;
+            }
+            registers_.write(MPI2_REPLY_POST_HOST_INDEX_OFFSET, replies_.index());
+            if (completion.kind == MPTReplyKind::addressReply && completion.frame &&
+                completion.smid == 0) {
+                processEvent(completion);
+                if (!replies_.recycle(completion)) { poisoned_ = true; return false; }
+                registers_.write(MPI2_REPLY_FREE_HOST_INDEX_OFFSET,
+                                 queues_.freeQueueIndex());
+                if (poisoned_) return false;
+                continue;
+            }
+            if (completion.kind == MPTReplyKind::addressReply && completion.frame &&
+                completion.smid == reservedSMID_ && eventAckInFlight_) {
+                if (queues_.replyFrameSizeBytes() < sizeof(MPI2_EVENT_ACK_REPLY)) {
+                    poisoned_ = true;
+                    return false;
+                }
+                MPI2_EVENT_ACK_REPLY ackReply{};
+                memcpy(&ackReply, completion.frame, sizeof(ackReply));
+                const bool ackValid = MPTEventAckReplyIsSuccess(
+                    &ackReply, queues_.replyFrameSizeBytes());
+                if (!replies_.recycle(completion)) poisoned_ = true;
+                registers_.write(MPI2_REPLY_FREE_HOST_INDEX_OFFSET,
+                                 queues_.freeQueueIndex());
+                eventAckInFlight_ = false;
+                if (!ackValid) poisoned_ = true;
+                if (poisoned_) return false;
+                postPendingEventAck();
+                continue;
+            }
+            if (completion.kind == MPTReplyKind::addressReply && replies_.recycle(completion)) {
+                registers_.write(MPI2_REPLY_FREE_HOST_INDEX_OFFSET,
+                                 queues_.freeQueueIndex());
+            }
+            poisoned_ = true;
+            return false;
+        }
+        poisoned_ = true;
+        return false;
+    }
+
+    bool readExtendedPage(uint8_t pageType, uint8_t pageVersion,
+                          uint32_t pageAddress, void *output,
+                          size_t outputCapacity) {
+        return readExtendedPageResult(pageType, pageVersion, pageAddress,
+                                      output, outputCapacity) ==
+               MPTConfigPageResult::success;
+    }
+
+    MPTConfigPageResult readExtendedPageResult(
+        uint8_t pageType, uint8_t pageVersion, uint32_t pageAddress,
+        void *output, size_t outputCapacity) {
+        if (poisoned_ || !output ||
+            outputCapacity < sizeof(MPI2_CONFIG_EXTENDED_PAGE_HEADER)) {
+            return MPTConfigPageResult::failure;
+        }
+
+        MPI2_CONFIG_REQUEST request{};
+        request.Action = MPI2_CONFIG_ACTION_PAGE_HEADER;
+        request.Function = MPI2_FUNCTION_CONFIG;
+        request.Header.PageVersion = pageVersion;
+        request.Header.PageType = MPI2_CONFIG_PAGETYPE_EXTENDED;
+        request.Header.PageNumber = 0;
+        request.ExtPageType = pageType;
+        // PAGE_HEADER identifies the page type and number only. The device
+        // handle belongs to PAGE_READ_CURRENT, as in FreeBSD mps.
+        MPI2_CONFIG_REPLY reply{};
+        if (!execute(request, reply)) return MPTConfigPageResult::failure;
+        const uint16_t headerStatus = OSSwapLittleToHostInt16(reply.IOCStatus) &
+                                      MPI2_IOCSTATUS_MASK;
+        if (headerStatus != MPI2_IOCSTATUS_SUCCESS || reply.ExtPageType != pageType ||
+            reply.Header.PageVersion < pageVersion) {
+            return MPTConfigPageResult::failure;
+        }
+
+        const uint16_t pageWords = OSSwapLittleToHostInt16(reply.ExtPageLength);
+        if (!MPTConfigPageFits(pageWords, queues_.configBufferSize(), outputCapacity))
+            return MPTConfigPageResult::failure;
+        const size_t pageBytes = static_cast<size_t>(pageWords) * 4;
+
+        void *pageBuffer = queues_.configBuffer(lastSMID_);
+        const uint64_t pageDMA = queues_.configBufferAddress(lastSMID_);
+        if (!pageBuffer || !pageDMA || pageBytes > MPI2_SGE_LENGTH_MASK)
+            return MPTConfigPageResult::failure;
+        memset(pageBuffer, 0, queues_.configBufferSize());
+
+        request = {};
+        request.Action = MPI2_CONFIG_ACTION_PAGE_READ_CURRENT;
+        request.Function = MPI2_FUNCTION_CONFIG;
+        request.ExtPageLength = OSSwapHostToLittleInt16(pageWords);
+        request.ExtPageType = pageType;
+        request.Header.PageVersion = pageVersion;
+        request.Header.PageType = MPI2_CONFIG_PAGETYPE_EXTENDED;
+        request.Header.PageNumber = 0;
+        request.PageAddress = OSSwapHostToLittleInt32(pageAddress);
+        const uint32_t sgeFlags = MPI2_SGE_FLAGS_SIMPLE_ELEMENT |
+                                  MPI2_SGE_FLAGS_64_BIT_ADDRESSING |
+                                  MPI2_SGE_FLAGS_IOC_TO_HOST |
+                                  MPI2_SGE_FLAGS_LAST_ELEMENT |
+                                  MPI2_SGE_FLAGS_END_OF_BUFFER |
+                                  MPI2_SGE_FLAGS_END_OF_LIST;
+        request.PageBufferSGE.MpiSimple.FlagsLength = OSSwapHostToLittleInt32(
+            (sgeFlags << MPI2_SGE_FLAGS_SHIFT) | static_cast<uint32_t>(pageBytes));
+        request.PageBufferSGE.MpiSimple.u.Address64.Low = OSSwapHostToLittleInt32(
+            static_cast<uint32_t>(pageDMA));
+        request.PageBufferSGE.MpiSimple.u.Address64.High = OSSwapHostToLittleInt32(
+            static_cast<uint32_t>(pageDMA >> 32));
+
+        if (!execute(request, reply)) return MPTConfigPageResult::failure;
+        const uint16_t readStatus = OSSwapLittleToHostInt16(reply.IOCStatus) &
+                                    MPI2_IOCSTATUS_MASK;
+        if (MPTIsSASDeviceEnumerationEnd(readStatus, pageType, pageAddress)) {
+            return MPTConfigPageResult::endOfEnumeration;
+        }
+        if (readStatus != MPI2_IOCSTATUS_SUCCESS) return MPTConfigPageResult::failure;
+        memcpy(output, pageBuffer, outputCapacity);
+        return MPTConfigPageResult::success;
+    }
+
+    bool poisoned() const { return poisoned_; }
+
+private:
+    bool execute(const MPI2_CONFIG_REQUEST &request, MPI2_CONFIG_REPLY &reply) {
+        return executeBytes(&request, sizeof(request), &reply, sizeof(reply),
+                            MPI2_FUNCTION_CONFIG);
+    }
+
+    bool executeBytes(const void *request, size_t requestBytes, void *reply,
+                      size_t replyCapacity, uint8_t expectedFunction) {
+        if (requestBytes > queues_.requestFrameSizeBytes() || !request || !reply ||
+            replyCapacity < 4 || poisoned_) return false;
+        uint16_t smid = 0;
+        if (!slots_.acquire(this, smid)) return false;
+        lastSMID_ = smid;
+        auto *frame = queues_.requestFrame(smid);
+        MPI2_REQUEST_DESCRIPTOR_UNION descriptor{};
+        if (!frame || !slots_.makeDefaultDescriptor(smid, 0, descriptor)) {
+            slots_.cancel(smid);
+            return false;
+        }
+        memset(frame, 0, queues_.requestFrameSizeBytes());
+        memcpy(frame, request, requestBytes);
+        __sync_synchronize();
+        poster_.post(descriptor);
+
+        for (unsigned elapsed = 0; elapsed < 60000; ++elapsed) {
+            MPTReply completion = replies_.pop();
+            if (completion.kind == MPTReplyKind::empty) {
+                IOSleep(1);
+                continue;
+            }
+            registers_.write(MPI2_REPLY_POST_HOST_INDEX_OFFSET, replies_.index());
+
+            if (completion.kind == MPTReplyKind::addressReply && completion.frame) {
+                bool responseCopied = false;
+                if (completion.smid == smid &&
+                    queues_.replyFrameSizeBytes() >= replyCapacity) {
+                    memcpy(reply, completion.frame, replyCapacity);
+                    responseCopied = true;
+                }
+                if (completion.smid == 0) {
+                    processEvent(completion);
+                    if (!replies_.recycle(completion)) {
+                        poisoned_ = true;
+                        return false;
+                    }
+                    registers_.write(MPI2_REPLY_FREE_HOST_INDEX_OFFSET,
+                                     queues_.freeQueueIndex());
+                    if (poisoned_) return false;
+                    continue;
+                }
+                if (completion.smid == reservedSMID_ && eventAckInFlight_) {
+                    if (queues_.replyFrameSizeBytes() < sizeof(MPI2_EVENT_ACK_REPLY)) {
+                        poisoned_ = true;
+                        return false;
+                    }
+                    MPI2_EVENT_ACK_REPLY ackReply{};
+                    memcpy(&ackReply, completion.frame, sizeof(ackReply));
+                    const bool ackValid = MPTEventAckReplyIsSuccess(
+                        &ackReply, queues_.replyFrameSizeBytes());
+                    if (!replies_.recycle(completion)) {
+                        poisoned_ = true;
+                        return false;
+                    }
+                    registers_.write(MPI2_REPLY_FREE_HOST_INDEX_OFFSET,
+                                     queues_.freeQueueIndex());
+                    if (!ackValid) {
+                        poisoned_ = true;
+                        return false;
+                    }
+                    eventAckInFlight_ = false;
+                    postPendingEventAck();
+                    if (poisoned_) return false;
+                    continue;
+                }
+                if (!replies_.recycle(completion)) {
+                    poisoned_ = true;
+                    return false;
+                }
+                registers_.write(MPI2_REPLY_FREE_HOST_INDEX_OFFSET,
+                                 queues_.freeQueueIndex());
+                if (completion.smid != smid || !responseCopied) {
+                    poisoned_ = true;
+                    return false;
+                }
+                const auto *replyBytes = static_cast<const uint8_t *>(reply);
+                const size_t messageBytes = static_cast<size_t>(replyBytes[2]) * 4;
+                if (replyBytes[3] != expectedFunction || messageBytes < replyCapacity ||
+                    messageBytes > queues_.replyFrameSizeBytes() ||
+                    slots_.taskForSMID(smid) != this) {
+                    // The descriptor alone cannot establish that the IOC
+                    // completed this request. Keep its slot until reset.
+                    poisoned_ = true;
+                    return false;
+                }
+                void *completedTask = nullptr;
+                if (!slots_.complete(smid, completedTask) || completedTask != this) {
+                    poisoned_ = true;
+                    return false;
+                }
+                return true;
+            }
+
+            // A SCSI-success descriptor cannot complete a CONFIG request.
+            poisoned_ = true;
+            return false;
+        }
+
+        // The IOC may still DMA into the request or page buffer. Do not free
+        // the SMID or its backing memory; require controller reset recovery.
+        poisoned_ = true;
+        return false;
+    }
+
+    void processEvent(const MPTReply &completion) {
+        auto *event = static_cast<MPI2_EVENT_NOTIFICATION_REPLY *>(completion.frame);
+        if (!MPTEventNotificationIsValid(event, queues_.replyFrameSizeBytes())) {
+            poisoned_ = true;
+            return;
+        }
+        if (MPTIsSASDiscoveryComplete(event, queues_.replyFrameSizeBytes()))
+            discoveryComplete_ = true;
+        if (eventCallback_) eventCallback_(event, eventContext_);
+        if (event->AckRequired == MPI2_EVENT_NOTIFICATION_ACK_REQUIRED) {
+            if (!pendingAcks_.push(event->Event, event->EventContext)) {
+                poisoned_ = true;
+                return;
+            }
+        }
+        postPendingEventAck();
+    }
+
+    void postPendingEventAck() {
+        if (eventAckInFlight_ || pendingAcks_.empty() || !reservedSMID_ || poisoned_) return;
+        auto *frame = queues_.requestFrame(reservedSMID_);
+        if (!frame) { poisoned_ = true; return; }
+        MPI2_EVENT_ACK_REQUEST request{};
+        request.Function = MPI2_FUNCTION_EVENT_ACK;
+        MPTEventAck pending{};
+        if (!pendingAcks_.pop(pending)) { poisoned_ = true; return; }
+        request.Event = pending.event;
+        request.EventContext = pending.context;
+        memset(frame, 0, queues_.requestFrameSizeBytes());
+        memcpy(frame, &request, sizeof(request));
+        MPI2_REQUEST_DESCRIPTOR_UNION descriptor{};
+        memset(&descriptor, 0, sizeof(descriptor));
+        descriptor.Default.RequestFlags = MPI2_REQ_DESCRIPT_FLAGS_DEFAULT_TYPE;
+        descriptor.Default.SMID = OSSwapHostToLittleInt16(reservedSMID_);
+        __sync_synchronize();
+        poster_.post(descriptor);
+        eventAckInFlight_ = true;
+    }
+
+    Registers &registers_;
+    QueueStorage &queues_;
+    MPTCommandSlots &slots_;
+    MPTReplyQueue<QueueStorage> &replies_;
+    MPTRequestPoster<Registers> &poster_;
+    uint16_t lastSMID_ = 0;
+    bool poisoned_ = false;
+    EventCallback eventCallback_ = nullptr;
+    void *eventContext_ = nullptr;
+    uint16_t &reservedSMID_;
+    // Must absorb a complete reply-post-queue burst while polled CONFIG
+    // transport is draining completions and issuing ACKs serially.
+    MPTEventAckQueue<1024> pendingAcks_{};
+    bool eventAckInFlight_ = false;
+    bool discoveryComplete_ = false;
+};

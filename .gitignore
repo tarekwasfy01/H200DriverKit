@@ -1,0 +1,17 @@
+work/
+build/
+DerivedData/
+*.kext/
+*.dext/
+*.app/
+*.o
+*.log
+*.provisionprofile
+*.mobileprovision
+*.p12
+*.p8
+*.key
+*.pem
+*.cer
+.DS_Store
+xcuserdata/
