@@ -120,6 +120,23 @@ Checkouts den Agent entfernen und am neuen Ort erneut installieren.
 Die älteren KEXT-Dokumente unter `docs/` beschreiben den separaten
 KEXT-Prototyp und dessen Testverfahren.
 
+## KEXT-Testbuild
+
+```sh
+./tools/build-kext-readonly.sh
+./tools/check-kext.sh
+```
+
+Der Build aktiviert ausschließlich den H200-SCSI-Pfad mit gesperrten
+schreibenden CDBs und aktiviertem Debug-Logging. Er installiert nichts.
+`check-kext.sh` führt `kmutil print-diagnostics` ohne Staging aus. Beim
+lokalen unsignierten Build meldet macOS ungültige Dateieigentümer und eine
+fehlende Signatur. Die Symbolauflösung weist außerdem auf zwei Referenzen
+aus `com.apple.kpi.private` hin. Dieser KEXT ist für eine reguläre Verteilung
+noch ungeeignet. Ein KEXT-Ladeversuch wurde nicht durchgeführt. Ein regulärer
+KEXT-Test auf aktuellen macOS-Versionen erfordert Systemfreigabe und meist
+einen Neustart. Die EFI bleibt unverändert.
+
 ## PCI-Freigabe auf dem getesteten System
 
 Version 0.4.0 begrenzt das PCI-Entitlement auf `1000:0072`. Beim Start meldete
