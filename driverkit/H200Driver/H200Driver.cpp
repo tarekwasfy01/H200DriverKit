@@ -34,6 +34,7 @@ struct H200DriverState {
     bool commandChanged = false;
     uint16_t originalCommand = 0;
     bool started = false;
+    bool sleeping = false;
     bool debug = false;
     uint64_t writableSASAddress = 0;
     uint32_t nextTaskID = 0;
@@ -122,10 +123,85 @@ kern_return_t IMPL(H200Driver, Stop) {
     return Stop(provider, SUPERDISPATCH);
 }
 
+// Called on the controller's serial queue after the map has been rebuilt.
+static bool reconcileTargets(H200Driver *owner, H200DriverState *state,
+                             const SASDeviceRecord previous[128]) {
+    const auto *current = state->session.targets();
+    for (unsigned id = 1; id < 128; ++id) {
+        if (previous[id].eligibleSCSITarget() &&
+            (!current[id].eligibleSCSITarget() || previous[id].sasAddress != current[id].sasAddress) &&
+            owner->UserDestroyTargetForID(id) != kIOReturnSuccess) return false;
+    }
+    OSDictionary *properties = OSDictionary::withCapacity(1);
+    if (!properties) return false;
+    bool ok = true;
+    for (unsigned id = 1; id < 128; ++id) {
+        if (current[id].eligibleSCSITarget() &&
+            (!previous[id].eligibleSCSITarget() || previous[id].sasAddress != current[id].sasAddress) &&
+            owner->UserCreateTargetForID(id, properties) != kIOReturnSuccess) {
+            ok = false;
+            break;
+        }
+    }
+    properties->release();
+    return ok;
+}
+
+static void completeQuiescedTasks(H200DriverState *state, H200Driver *owner) {
+    state->tasks.failAllAfterConfirmedReset([owner](OSAction *action, SCSIUserParallelResponse response) {
+        owner->ParallelTaskCompletion(action, response);
+    });
+}
+
 kern_return_t IMPL(H200Driver, SetPowerState) {
     auto *state = ivars ? ivars->state : nullptr;
-    if (state && state->started && powerFlags != kIOServicePowerCapabilityOn)
-        stopOnFault(state, this, "power transition; reactivation required");
+    if (state && state->started && powerFlags != kIOServicePowerCapabilityOn) {
+        state->started = false;
+        state->registers.write(MPI2_HOST_INTERRUPT_MASK_OFFSET, UINT32_MAX);
+        if (state->session.stopAfterQuiesce(true)) {
+            completeQuiescedTasks(state, this);
+            state->sleeping = true;
+            os_log(OS_LOG_DEFAULT, "H200: controller quiesced for power transition");
+        } else {
+            os_log(OS_LOG_DEFAULT, "H200: power transition reset unconfirmed; DMA retained");
+        }
+    } else if (state && state->sleeping && powerFlags == kIOServicePowerCapabilityOn) {
+        uint32_t id = 0, subsystem = 0;
+        uint16_t command = UINT16_MAX;
+        state->pci->ConfigurationRead32(0, &id);
+        state->pci->ConfigurationRead32(0x2c, &subsystem);
+        state->pci->ConfigurationRead16(4, &command);
+        uint32_t doorbell = state->registers.read(MPI2_DOORBELL_OFFSET);
+        if (id == 0x00721000 && subsystem == 0x1f1c1028 && command != UINT16_MAX &&
+            doorbell != UINT32_MAX && !(doorbell & MPI2_DOORBELL_USED) &&
+            (doorbell & MPI2_IOC_STATE_MASK) == MPI2_IOC_STATE_READY &&
+            ((doorbell & MPI2_DOORBELL_WHO_INIT_MASK) >> MPI2_DOORBELL_WHO_INIT_SHIFT) != MPI2_WHOINIT_PCI_PEER) {
+            SASDeviceRecord previous[128];
+            memcpy(previous, state->session.targets(), sizeof(previous));
+            state->pci->ConfigurationWrite16(4, command | 0x0006);
+            state->topologyChanged = false;
+            bool ok = state->session.start(true) == MPTSessionResult::success;
+            if (ok) ok = reconcileTargets(this, state, previous);
+            if (ok) {
+                state->registers.write(MPI2_HOST_INTERRUPT_MASK_OFFSET,
+                    UINT32_MAX & ~static_cast<uint32_t>(MPI2_HIM_REPLY_INT_MASK));
+                state->started = true;
+                ok = state->timer->WakeAtTime(kIOTimerClockUptimeRaw,
+                    clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 1000000000ULL, 0) == kIOReturnSuccess;
+            }
+            if (!ok) {
+                state->started = false;
+                state->registers.write(MPI2_HOST_INTERRUPT_MASK_OFFSET, UINT32_MAX);
+                if (state->session.stopAfterQuiesce(true)) completeQuiescedTasks(state, this);
+                os_log(OS_LOG_DEFAULT, "H200: resume failed; controller remains stopped");
+            } else {
+                os_log(OS_LOG_DEFAULT, "H200: controller resumed");
+            }
+        } else {
+            os_log(OS_LOG_DEFAULT, "H200: controller not ready on wake");
+        }
+        state->sleeping = false;
+    }
     return SetPowerState(powerFlags, SUPERDISPATCH);
 }
 
@@ -320,29 +396,10 @@ void IMPL(H200Driver, TimerOccurred) {
                 stopOnFault(state, this, "topology discovery failed");
                 return;
             }
-            const auto *current = state->session.targets();
-            for (unsigned id = 1; id < 128; ++id) {
-                if (previous[id].eligibleSCSITarget() &&
-                    (!current[id].eligibleSCSITarget() || previous[id].sasAddress != current[id].sasAddress)) {
-                    if (UserDestroyTargetForID(id) != kIOReturnSuccess) {
-                        stopOnFault(state, this, "target removal failed");
-                        return;
-                    }
-                }
+            if (!reconcileTargets(this, state, previous)) {
+                stopOnFault(state, this, "target reconciliation failed");
+                return;
             }
-            OSDictionary *properties = OSDictionary::withCapacity(1);
-            if (!properties) { stopOnFault(state, this, "target properties allocation failed"); return; }
-            bool created = true;
-            for (unsigned id = 1; id < 128; ++id) {
-                if (current[id].eligibleSCSITarget() &&
-                    (!previous[id].eligibleSCSITarget() || previous[id].sasAddress != current[id].sasAddress) &&
-                    UserCreateTargetForID(id, properties) != kIOReturnSuccess) {
-                    created = false;
-                    break;
-                }
-            }
-            properties->release();
-            if (!created) { stopOnFault(state, this, "target creation failed"); return; }
             os_log(OS_LOG_DEFAULT, "H200: SAS topology refreshed");
         }
     }

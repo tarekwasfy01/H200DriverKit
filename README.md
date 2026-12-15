@@ -35,8 +35,9 @@ Die Optionen beeinflussen nur das erzeugte Bundle.
   von DMA verlangt. Ein fehlgeschlagener Reset hält Speicher zurück.
 - Entfernte Target-IDs werden während derselben Sitzung nicht neu vergeben.
   Bei ausgeschöpften IDs stoppt der Treiber die Verarbeitung.
-- Nach einer Power-Transition stoppt der Treiber. Automatische
-  Wiederaufnahme nach Sleep/Wake ist noch nicht implementiert.
+- Sleep/Wake versucht nach bestätigtem Reset und erneuter PCI-Prüfung eine
+  Wiederaufnahme mit stabilen Target-IDs. Bei Fehlern bleibt I/O gestoppt.
+  Dieser Pfad ist nur offline geprüft.
 - Schreibende und unbekannte CDBs sind standardmäßig gesperrt. Eine einzelne
   SAS-Adresse lässt sich über `H200WritableSASAddress` in der Personality
   freigeben. Nur eine ausdrücklich identifizierte entbehrliche Testplatte
@@ -61,6 +62,16 @@ Profilzuordnung und erforderliche Entitlements, signiert verschachtelt und
 verifiziert die Signaturen. Apple prüft die tatsächliche Berechtigung bei
 der Aktivierung. Die Host-App bietet eine manuelle Aktivierung und
 Deaktivierung. Eine Development-Signatur erlaubt keine allgemeine Verteilung.
+
+```sh
+./tools/verify-signed.py build/signed/H200Host.app
+```
+
+Signierte lokale Bundles und Profile liegen unter `build/` und werden nicht
+versioniert. `--probe` führt keine IOC-Initialisierung aus. Auch die Probe
+benötigt eine System-Extension-Aktivierung. `--bringup` kann den Controller
+initialisieren und bei Fehlern zurücksetzen. Vor einem Hardwaretest alle
+angeschlossenen Laufwerke eindeutig identifizieren.
 
 ## Diagnose
 

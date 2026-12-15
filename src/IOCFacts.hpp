@@ -32,7 +32,8 @@ public:
         if (initial == UINT32_MAX) {
             return FactsResult::unavailable;
         }
-        if (initial & MPI2_DOORBELL_USED) {
+        if ((initial & MPI2_DOORBELL_USED) ||
+            ((initial & MPI2_DOORBELL_WHO_INIT_MASK) >> MPI2_DOORBELL_WHO_INIT_SHIFT) == MPI2_WHOINIT_PCI_PEER) {
             return FactsResult::busy;
         }
         if ((initial & MPI2_IOC_STATE_MASK) != MPI2_IOC_STATE_READY) {

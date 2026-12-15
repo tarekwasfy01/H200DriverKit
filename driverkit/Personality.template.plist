@@ -32,5 +32,7 @@
 			<string></string>
 		</dict>
 	</dict>
+	<key>OSBundleUsageDescription</key>
+	<string>Provides access to storage devices connected to the Dell H200 SAS controller.</string>
 </dict>
 </plist>

@@ -3,6 +3,7 @@
 #include <PCIDriverKit/IOPCIDevice.h>
 #include <DriverKit/IOLib.h>
 #include <stdint.h>
+#include "MPTRegisterWindow.hpp"
 
 // The caller owns an exclusive Open() session for the entire lifetime.
 // BAR1 is the SAS2008 register aperture. MemoryRead32 returns host order.
@@ -13,7 +14,7 @@ public:
         uint8_t index = 0, type = 0;
         uint64_t size = 0;
         if (device->GetBARInfo(kPCIMemoryRangeBAR1, &index, &size, &type) != kIOReturnSuccess ||
-            size < 0x70 || (type & 1)) return false;
+            !MPTRegisterWindowFits(size) || (type & kPCIBARTypeIO)) return false;
         device_ = device;
         index_ = index;
         size_ = size;

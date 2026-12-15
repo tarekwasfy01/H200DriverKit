@@ -69,7 +69,7 @@ class SimIOC {
     std::array<uint8_t, 4096> data_{};
     bool dropNext_ = false, failScsi_ = false, failAck_ = false, malformedEvent_ = false;
     bool holdNextScsi_ = false, rejectNextTM_ = false;
-    bool rejectInit_ = false, corruptInit_ = false;
+    bool rejectInit_ = false, corruptInit_ = false, replaceSecond_ = false;
     unsigned configFault_ = 0;
     uint16_t heldSMID_ = 0;
     static constexpr uint64_t dataBus = 0x80000000ULL;
@@ -160,7 +160,7 @@ class SimIOC {
                 assert(page);
                 page->DevHandle = n ? 20 : 10;
                 page->SASAddress.High = 0x50000000;
-                page->SASAddress.Low = n + 1;
+                page->SASAddress.Low = n + 1 + (replaceSecond_ && n == 1 ? 100 : 0);
                 page->DeviceInfo = MPI2_SAS_DEVICE_INFO_END_DEVICE |
                                    MPI2_SAS_DEVICE_INFO_SSP_TARGET;
                 page->Flags = MPI2_SAS_DEVICE0_FLAGS_DEVICE_PRESENT;
@@ -301,6 +301,7 @@ class SimIOC {
 public:
     SimIOC(SimDma &dma, MPTQueues<SimDma> &queues) : dma_(dma), queues_(&queues) {}
     void bindQueues(MPTQueues<SimDma> &queues) { queues_ = &queues; }
+    void replaceSecondDevice() { replaceSecond_ = true; }
     void emitDiscoveryEvent() {
         struct Event {
             uint8_t header[offsetof(MPI2_EVENT_NOTIFICATION_REPLY, EventData)];
@@ -410,6 +411,14 @@ int main() {
         assert(session.targets()[1].eligibleSCSITarget());
         puts("PASS asynchronous event, ACK and topology refresh");
         assert(session.start() == MPTSessionResult::alreadyStarted);
+        const uint64_t originalAddress = session.targets()[1].sasAddress;
+        assert(session.stopAfterQuiesce(true) && !session.running());
+        assert(session.targets()[1].sasAddress == originalAddress);
+        ioc.replaceSecondDevice();
+        assert(session.start(true) == MPTSessionResult::success);
+        assert(session.targets()[1].sasAddress == originalAddress);
+        assert(!session.targets()[2].eligibleSCSITarget());
+        assert(session.targets()[3].eligibleSCSITarget());
         assert(session.stopAfterQuiesce() && !session.running());
         assert(!dma.virtualAddress());
         assert(session.start() == MPTSessionResult::success);

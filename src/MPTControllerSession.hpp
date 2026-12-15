@@ -31,7 +31,9 @@ public:
         if (iocMayOwnDMA_) dma_.abandonForSafety();
     }
 
-    MPTSessionResult start() {
+    // Resume preserves target IDs and the retired-ID set from the same
+    // service instance. A new service starts with an empty map.
+    MPTSessionResult start(bool resume = false) {
         if (iocMayOwnDMA_ || running_) return MPTSessionResult::alreadyStarted;
         const uint32_t doorbell = registers_.read(MPI2_DOORBELL_OFFSET);
         if (doorbell == UINT32_MAX || (doorbell & MPI2_DOORBELL_USED) ||
@@ -54,18 +56,20 @@ public:
         SASDeviceDiscovery discovery(config_);
         if (!discovery.enumerate([&discovered](const SASDeviceRecord &record) {
                 return discovered.append(record);
-            }) || !SASDeviceTargetMap::rebuild(targets_, discovered, scratch_))
+            }) || !SASDeviceTargetMap::rebuild(targets_, discovered, scratch_,
+                                                resume ? usedTargetIDs_ : nullptr))
             return MPTSessionResult::topologyFailed;
         memcpy(targets_, scratch_, sizeof(targets_));
-        memset(usedTargetIDs_, 0, sizeof(usedTargetIDs_));
-        for (unsigned id = 1; id < 128; ++id) usedTargetIDs_[id] = targets_[id].eligibleSCSITarget();
+        if (!resume) memset(usedTargetIDs_, 0, sizeof(usedTargetIDs_));
+        for (unsigned id = 1; id < 128; ++id)
+            if (targets_[id].eligibleSCSITarget()) usedTargetIDs_[id] = true;
         running_ = true;
         return MPTSessionResult::success;
     }
 
     // Only call after submission is stopped and the platform has retained all
     // outstanding task mappings. A failed reset leaves queue DMA quarantined.
-    bool stopAfterQuiesce() {
+    bool stopAfterQuiesce(bool preserveTopology = false) {
         running_ = false;
         if (!iocMayOwnDMA_) return true;
         if (MPIMessageUnitResetToReady(registers_) != IOCResetResult::success ||
@@ -73,7 +77,10 @@ public:
         iocMayOwnDMA_ = false;
         config_.resetAfterConfirmedIOCReset();
         replies_.resetAfterConfirmedIOCReset();
-        memset(targets_, 0, sizeof(targets_));
+        if (!preserveTopology) {
+            memset(targets_, 0, sizeof(targets_));
+            memset(usedTargetIDs_, 0, sizeof(usedTargetIDs_));
+        }
         return true;
     }
 

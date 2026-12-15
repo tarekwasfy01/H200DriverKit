@@ -31,10 +31,23 @@ def permitted(required, granted):
     return type(required) is type(granted) and required == granted
 
 
-def prepare(profile_path, template_path, bundle_id):
+def profile_payload(profile_path):
     # Decode the signed payload locally. macOS validates Apple trust at activation.
-    profile = plistlib.loads(run("/usr/bin/openssl", "smime", "-verify", "-noverify",
-                                  "-inform", "DER", "-in", str(profile_path), capture=True))
+    return plistlib.loads(run("/usr/bin/openssl", "smime", "-verify", "-noverify",
+                              "-inform", "DER", "-in", str(profile_path), capture=True))
+
+
+def verify_certificate(bundle, profile_path):
+    allowed = profile_payload(profile_path).get("DeveloperCertificates", [])
+    with tempfile.TemporaryDirectory() as temp:
+        prefix = str(Path(temp) / "cert")
+        run("/usr/bin/codesign", "-d", "--extract-certificates=" + prefix, str(bundle), capture=True)
+        if Path(prefix + "0").read_bytes() not in allowed:
+            raise ValueError("Signing certificate is not authorized by the profile")
+
+
+def prepare(profile_path, template_path, bundle_id):
+    profile = profile_payload(profile_path)
     import datetime
     expiry = profile.get("ExpirationDate")
     if not expiry or expiry.replace(tzinfo=datetime.timezone.utc) <= datetime.datetime.now(datetime.timezone.utc):
@@ -65,6 +78,7 @@ def prepare(profile_path, template_path, bundle_id):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--identity", required=True, help="Local codesign identity name or SHA-1")
+    parser.add_argument("--keychain", type=Path, help="Optional local signing keychain")
     parser.add_argument("--driver-profile", required=True, type=Path)
     parser.add_argument("--host-profile", required=True, type=Path)
     parser.add_argument("--app", type=Path, default=ROOT / "build/driverkit/H200Host.app")
@@ -78,7 +92,8 @@ def main():
     ht, he = prepare(args.host_profile, ROOT / "driverkit/Host.entitlements", HOST_ID)
     if dt != ht:
         parser.error("Host and driver profiles must belong to the same team")
-    identities = run("/usr/bin/security", "find-identity", "-v", "-p", "codesigning", capture=True)
+    keychain = [str(args.keychain)] if args.keychain else []
+    identities = run("/usr/bin/security", "find-identity", "-v", "-p", "codesigning", *keychain, capture=True)
     if b"0 valid identities found" in identities:
         parser.error("No valid local code-signing identity is available")
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -88,14 +103,17 @@ def main():
         driver = staging / "Contents/Library/SystemExtensions" / (DRIVER_ID + ".dext")
         if not driver.is_dir():
             raise ValueError("Driver extension missing")
-        shutil.copyfile(args.driver_profile, driver / "Contents/embedded.provisionprofile")
+        shutil.copyfile(args.driver_profile, driver / "embedded.provisionprofile")
         shutil.copyfile(args.host_profile, staging / "Contents/embedded.provisionprofile")
-        for name, bundle, ent in (("driver", driver, de), ("host", staging, he)):
+        for name, bundle, ent, profile in (("driver", driver, de, args.driver_profile),
+                                           ("host", staging, he, args.host_profile)):
             path = Path(temp) / (name + ".plist")
             path.write_bytes(plistlib.dumps(ent))
+            keychain_args = ["--keychain", str(args.keychain)] if args.keychain else []
             run("/usr/bin/codesign", "--force", "--sign", args.identity, "--timestamp=none",
-                "--options", "runtime", "--entitlements", str(path), str(bundle))
+                *keychain_args, "--options", "runtime", "--entitlements", str(path), str(bundle))
             run("/usr/bin/codesign", "--verify", "--strict", str(bundle))
+            verify_certificate(bundle, profile)
         os.rename(staging, args.output)
     print("Signed development app:", args.output)
     print("No extension was installed or activated.")
