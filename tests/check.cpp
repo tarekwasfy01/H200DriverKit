@@ -13,6 +13,7 @@
 #include "MPTReadOnlyPolicy.hpp"
 #include "MPTReplyQueue.hpp"
 #include "MPTDmaLimits.hpp"
+#include "MPTDmaRegion.hpp"
 #include "MPTRegisterWindow.hpp"
 #include "MPTConfigResult.hpp"
 #include "SASDeviceDiscovery.hpp"
@@ -168,6 +169,17 @@ struct FakeReplyRing {
 };
 
 int main() {
+    {
+        alignas(16) uint8_t first[64]{};
+        alignas(16) uint8_t second[64]{};
+        const MPTDmaRegion firstRegion{first, 0x100000, sizeof(first)};
+        const MPTDmaRegion secondRegion{second, 0x200000, sizeof(second)};
+        assert(firstRegion.valid() && secondRegion.valid());
+        assert(firstRegion.deviceAddressFor(first + 16, 16) == 0x100010);
+        assert(secondRegion.deviceAddressFor(second + 16, 16) == 0x200010);
+        assert(firstRegion.deviceAddressFor(first + 63, 2) == 0);
+        assert(firstRegion.deviceAddressFor(second, 1) == 0);
+    }
     static_assert(!MPTRegisterWindowFits(0xC7) && MPTRegisterWindowFits(0xC8),
                   "Register window must include the complete request post register");
     static_assert(MPTRegisterWindowFits(65536), "H200 BAR1 window");

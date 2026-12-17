@@ -83,26 +83,37 @@ void H200Driver::free() {
 }
 
 kern_return_t IMPL(H200Driver, Start) {
-    return Start(provider, SUPERDISPATCH);
+    const kern_return_t result = Start(provider, SUPERDISPATCH);
+    os_log(OS_LOG_DEFAULT, "H200: superclass Start returned 0x%x", result);
+    return result;
 }
 
 static void stopOnFault(H200DriverState *state, H200Driver *owner, const char *reason);
 
+template <typename Source>
+static void cancelSource(Source *source, OSAction *action) {
+    if (source) {
+        // Keep the source alive until its last callback has drained. The
+        // callbacks use ivars, which Stop has already detached from this state.
+        source->retain();
+        const auto result = source->Cancel(^{ source->release(); });
+        if (result != kIOReturnSuccess) {
+            source->release();
+            os_log(OS_LOG_DEFAULT, "H200: event source cancellation failed 0x%x", result);
+        }
+        source->release();
+    }
+    if (action) action->release();
+}
+
 static void destroyState(H200DriverState *state, H200Driver *owner) {
     if (!state) return;
     state->started = false;
-    if (state->timer) {
-        state->timer->Cancel(nullptr);
-        state->timer->release();
-    }
-    if (state->timerAction) state->timerAction->release();
-    if (state->interrupt) {
-        state->interrupt->Cancel(nullptr);
-        state->interrupt->release();
-    }
-    if (state->interruptAction) state->interruptAction->release();
+    if (state->session.running())
+        state->registers.write(MPI2_HOST_INTERRUPT_MASK_OFFSET, UINT32_MAX);
+    cancelSource(state->timer, state->timerAction);
+    cancelSource(state->interrupt, state->interruptAction);
     if (state->auxiliary) state->auxiliary->release();
-    state->started = false;
     if (!state->session.stopAfterQuiesce()) {
         // Never free queues or complete framework buffers while DMA may run.
         os_log(OS_LOG_DEFAULT, "H200: IOC reset unconfirmed; retaining DMA state");
@@ -119,10 +130,13 @@ static void destroyState(H200DriverState *state, H200Driver *owner) {
 }
 
 kern_return_t IMPL(H200Driver, Stop) {
+    os_log(OS_LOG_DEFAULT, "H200: Stop entered");
     auto *state = ivars ? ivars->state : nullptr;
     if (ivars) ivars->state = nullptr;
     destroyState(state, this);
-    return Stop(provider, SUPERDISPATCH);
+    const auto result = Stop(provider, SUPERDISPATCH);
+    os_log(OS_LOG_DEFAULT, "H200: superclass Stop returned 0x%x", result);
+    return result;
 }
 
 // Called on the controller's serial queue after the map has been rebuilt.
@@ -232,20 +246,26 @@ static OSDictionary *makeHBAConstraints() {
 }
 
 kern_return_t IMPL(H200Driver, UserInitializeController) {
-    if (!ivars || ivars->state) return kIOReturnNotReady;
+    os_log(OS_LOG_DEFAULT, "H200: UserInitializeController entered bringup=%u facts=%u",
+        enabledProperty(this, "H200EnableControllerBringup"),
+        enabledProperty(this, "H200EnableIOCFacts"));
+    if (!ivars || ivars->state) { os_log(OS_LOG_DEFAULT, "H200: init rejected: state unavailable"); return kIOReturnNotReady; }
     if (!enabledProperty(this, "H200EnableControllerBringup") &&
         !enabledProperty(this, "H200EnableIOCFacts")) return kIOReturnUnsupported;
     OSDictionary *constraints = makeHBAConstraints();
-    if (!constraints) return kIOReturnNoMemory;
+    if (!constraints) { os_log(OS_LOG_DEFAULT, "H200: init rejected: constraints allocation"); return kIOReturnNoMemory; }
     kern_return_t constraintsResult = UserReportHBAConstraints(constraints);
     constraints->release();
-    if (constraintsResult != kIOReturnSuccess) return constraintsResult;
+    if (constraintsResult != kIOReturnSuccess) { os_log(OS_LOG_DEFAULT, "H200: HBA constraints rejected 0x%x", constraintsResult); return constraintsResult; }
     auto *pci = OSDynamicCast(IOPCIDevice, GetProvider());
-    if (!pci || pci->Open(this) != kIOReturnSuccess) return kIOReturnNotOpen;
+    if (!pci) { os_log(OS_LOG_DEFAULT, "H200: provider is not IOPCIDevice"); return kIOReturnNotOpen; }
+    kern_return_t openResult = pci->Open(this);
+    if (openResult != kIOReturnSuccess) { os_log(OS_LOG_DEFAULT, "H200: PCI Open failed 0x%x", openResult); return kIOReturnNotOpen; }
     uint32_t id = 0, subsystem = 0;
     pci->ConfigurationRead32(0, &id);
     pci->ConfigurationRead32(0x2c, &subsystem);
     if (id != 0x00721000 || subsystem != 0x1f1c1028) {
+        os_log(OS_LOG_DEFAULT, "H200: PCI identity mismatch id=%08x subsystem=%08x", id, subsystem);
         pci->Close(this);
         return kIOReturnNoDevice;
     }
@@ -253,7 +273,28 @@ kern_return_t IMPL(H200Driver, UserInitializeController) {
     if (!memory) { pci->Close(this); return kIOReturnNoMemory; }
     auto *state = new (memory) H200DriverState(pci);
     state->opened = true;
+    // BAR MMIO is inaccessible until PCI memory decoding is enabled. Keep bus
+    // mastering disabled until queue DMA has been allocated and IOC_INIT starts.
+    uint16_t originalCommand = UINT16_MAX;
+    pci->ConfigurationRead16(4, &originalCommand);
+    if (originalCommand == UINT16_MAX) {
+        os_log(OS_LOG_DEFAULT, "H200: PCI command register unreadable before BAR access");
+        destroyState(state, this);
+        return kIOReturnNoDevice;
+    }
+    state->originalCommand = originalCommand;
+    state->commandChanged = true;
+    pci->ConfigurationWrite16(4, originalCommand | 0x0002);
+    uint16_t decodingCommand = UINT16_MAX;
+    pci->ConfigurationRead16(4, &decodingCommand);
+    os_log(OS_LOG_DEFAULT, "H200: PCI command before=%04x after memory enable=%04x",
+        originalCommand, decodingCommand);
+    if (decodingCommand == UINT16_MAX || !(decodingCommand & 0x0002)) {
+        destroyState(state, this);
+        return kIOReturnNotReady;
+    }
     if (!state->registers.attach(pci)) {
+        os_log(OS_LOG_DEFAULT, "H200: BAR1 register mapping failed");
         destroyState(state, this);
         return kIOReturnNoDevice;
     }
@@ -272,7 +313,10 @@ kern_return_t IMPL(H200Driver, UserInitializeController) {
     if (doorbell == UINT32_MAX || (doorbell & MPI2_DOORBELL_USED) ||
         (doorbell & MPI2_IOC_STATE_MASK) != MPI2_IOC_STATE_READY ||
         ((doorbell & MPI2_DOORBELL_WHO_INIT_MASK) >> MPI2_DOORBELL_WHO_INIT_SHIFT) == MPI2_WHOINIT_PCI_PEER) {
-        os_log(OS_LOG_DEFAULT, "H200: IOC is not an unowned READY controller");
+        os_log(OS_LOG_DEFAULT, "H200: IOC not unowned READY doorbell=%08x state=%u used=%u owner=%u",
+            doorbell, doorbell & MPI2_IOC_STATE_MASK,
+            (doorbell & MPI2_DOORBELL_USED) != 0,
+            (doorbell & MPI2_DOORBELL_WHO_INIT_MASK) >> MPI2_DOORBELL_WHO_INIT_SHIFT);
         destroyState(state, this);
         return kIOReturnNotReady;
     }
@@ -288,19 +332,37 @@ kern_return_t IMPL(H200Driver, UserInitializeController) {
     if (ret == kIOReturnSuccess)
         ret = state->interrupt->SetHandler(state->interruptAction);
     if (ret != kIOReturnSuccess) {
+        os_log(OS_LOG_DEFAULT, "H200: interrupt setup failed 0x%x", ret);
         destroyState(state, this);
         return ret;
     }
     uint16_t command = 0;
     pci->ConfigurationRead16(4, &command);
-    if (command == UINT16_MAX) { destroyState(state, this); return kIOReturnNoDevice; }
-    state->originalCommand = command;
-    state->commandChanged = true;
+    if (command == UINT16_MAX) {
+        os_log(OS_LOG_DEFAULT, "H200: PCI command register unreadable value=%04x", command);
+        destroyState(state, this);
+        return kIOReturnNoDevice;
+    }
     pci->ConfigurationWrite16(4, command | 0x0006);
     state->registers.write(MPI2_HOST_INTERRUPT_MASK_OFFSET, UINT32_MAX);
     const auto result = state->session.start();
     if (result != MPTSessionResult::success) {
-        os_log(OS_LOG_DEFAULT, "H200: controller startup failed %u", static_cast<unsigned>(result));
+        const uint32_t failedDoorbell = state->registers.read(MPI2_DOORBELL_OFFSET);
+        const uint32_t interruptStatus = state->registers.read(MPI2_HOST_INTERRUPT_STATUS_OFFSET);
+        auto &queues = state->session.queues();
+        const auto *request = reinterpret_cast<const uint8_t *>(queues.requestFrame(2));
+        uint32_t requestWords[2]{};
+        if (request) memcpy(requestWords, request, sizeof(requestWords));
+        os_log(OS_LOG_DEFAULT, "H200: controller startup failed result=%u doorbell=%08x state=%u used=%u owner=%u HIS=%08x postIndex=%u freeIndex=%u replyDescriptor=%016llx requestDMA=%08x freeDMA=%08x postDMA=%08x eventRequest=%08x:%08x",
+            static_cast<unsigned>(result), failedDoorbell,
+            failedDoorbell & MPI2_IOC_STATE_MASK,
+            (failedDoorbell & MPI2_DOORBELL_USED) != 0,
+            (failedDoorbell & MPI2_DOORBELL_WHO_INIT_MASK) >> MPI2_DOORBELL_WHO_INIT_SHIFT,
+            interruptStatus, state->session.replies().index(), queues.freeQueueIndex(),
+            static_cast<unsigned long long>(state->session.replies().pendingDescriptor()),
+            static_cast<uint32_t>(queues.requestAddress()),
+            static_cast<uint32_t>(queues.freeAddress()),
+            static_cast<uint32_t>(queues.postAddress()), requestWords[0], requestWords[1]);
         destroyState(state, this);
         return kIOReturnError;
     }

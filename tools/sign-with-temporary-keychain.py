@@ -27,6 +27,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("key", "certificate", "driver-profile", "host-profile", "output"):
         parser.add_argument("--" + name, required=True, type=Path)
+    parser.add_argument("--intermediate-certificate", type=Path,
+                        help="Optional public Apple certificate authority intermediate")
     parser.add_argument("--app", type=Path, default=ROOT / "build/driverkit/H200Host.app")
     parser.add_argument("--builtin", action="store_true", help="Require the PCI built-in profile grant")
     args = parser.parse_args()
@@ -56,6 +58,9 @@ def main():
             run([SECURITY, "list-keychains", "-d", "user", "-s", *original])
             run([SECURITY, "unlock-keychain", "-p", password, str(keychain)])
             run([SECURITY, "import", str(p12), "-k", str(keychain), "-P", password, "-T", "/usr/bin/codesign"])
+            if args.intermediate_certificate:
+                run([SECURITY, "import", str(args.intermediate_certificate), "-k", str(keychain),
+                     "-T", "/usr/bin/codesign"])
             run([SECURITY, "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:",
                  "-s", "-k", password, str(keychain)])
             identity = hashlib.sha1(der).hexdigest()

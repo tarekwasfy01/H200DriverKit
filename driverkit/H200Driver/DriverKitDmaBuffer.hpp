@@ -4,85 +4,105 @@
 #include <DriverKit/IODMACommand.h>
 #include <DriverKit/IOService.h>
 #include <DriverKit/IOReturn.h>
+#include <os/log.h>
 #include <stdint.h>
 #include <string.h>
+#include "MPTDmaRegion.hpp"
 
 // DMA mappings are created for the PCI device, never from virtual addresses.
-// MPI queue memory must fit in one contiguous 32-bit device address range.
+// Each MPI region must fit in a contiguous 32-bit device address range.
 class DriverKitDmaBuffer {
+    struct RegionStorage {
+        IOBufferMemoryDescriptor *memory = nullptr;
+        IODMACommand *command = nullptr;
+        bool prepared = false;
+        MPTDmaRegion region{};
+    };
+    static constexpr unsigned kMaximumRegions = 512;
 public:
+    static constexpr bool kSeparateRegions = true;
     explicit DriverKitDmaBuffer(IOService *device) : device_(device) {}
     DriverKitDmaBuffer(const DriverKitDmaBuffer &) = delete;
     DriverKitDmaBuffer &operator=(const DriverKitDmaBuffer &) = delete;
     ~DriverKitDmaBuffer() { release(); }
 
-    int allocate(size_t bytes, size_t alignment, uint64_t limit) {
-        release();
-        if (!device_ || !bytes || !alignment || limit > UINT32_MAX) return -1;
-        if (IOBufferMemoryDescriptor::Create(kIOMemoryDirectionInOut, bytes, alignment,
-                &memory_) != kIOReturnSuccess) return -2;
-        if (memory_->SetLength(bytes) != kIOReturnSuccess) { release(); return -3; }
+    int allocateRegion(size_t bytes, size_t alignment, uint64_t limit,
+                       MPTDmaRegion &resultRegion) {
+        resultRegion = {};
+        if (!device_ || !bytes || !alignment || limit > UINT32_MAX ||
+            regionCount_ == kMaximumRegions) return -1;
+        auto &slot = regions_[regionCount_];
+        kern_return_t result = IOBufferMemoryDescriptor::Create(
+            kIOMemoryDirectionInOut, bytes, alignment, &slot.memory);
+        if (result != kIOReturnSuccess) return failRegion(slot, result, -2);
         IOAddressSegment virtualRange{};
-        if (memory_->GetAddressRange(&virtualRange) != kIOReturnSuccess ||
-            !virtualRange.address || virtualRange.length < bytes) { release(); return -4; }
+        result = slot.memory->GetAddressRange(&virtualRange);
+        if (result != kIOReturnSuccess || !virtualRange.address || virtualRange.length < bytes)
+            return failRegion(slot, result, -3);
         IODMACommandSpecification specification{};
         specification.maxAddressBits = 32;
-        if (IODMACommand::Create(device_, kIODMACommandCreateNoOptions, &specification,
-                &command_) != kIOReturnSuccess) { release(); return -5; }
+        result = IODMACommand::Create(device_, kIODMACommandCreateNoOptions,
+                                      &specification, &slot.command);
+        if (result != kIOReturnSuccess) return failRegion(slot, result, -4);
         IOAddressSegment segments[32]{};
         uint32_t count = 32;
         uint64_t flags = 0;
-        if (command_->PrepareForDMA(kIODMACommandPrepareForDMANoOptions, memory_, 0, bytes,
-                &flags, &count, segments) != kIOReturnSuccess) { release(); return -6; }
-        prepared_ = true;
-        if (count != 1 || segments[0].length < bytes || !segments[0].address ||
-            segments[0].address > limit || bytes - 1 > limit - segments[0].address) {
-            release(); return -7;
+        result = slot.command->PrepareForDMA(kIODMACommandPrepareForDMANoOptions,
+            slot.memory, 0, bytes, &flags, &count, segments);
+        if (result != kIOReturnSuccess) return failRegion(slot, result, -5);
+        slot.prepared = true;
+        const uint64_t address = count ? segments[0].address : 0;
+        size_t covered = 0;
+        if (!address || address % alignment || address > limit ||
+            bytes - 1 > limit - address || count > 32)
+            return failRegion(slot, kIOReturnNotAligned, -6);
+        for (uint32_t index = 0; index < count; ++index) {
+            if (segments[index].address != address + covered ||
+                !segments[index].length || segments[index].length > bytes - covered)
+                return failRegion(slot, kIOReturnNotAligned, -6);
+            covered += segments[index].length;
         }
-        address_ = reinterpret_cast<uint8_t *>(virtualRange.address);
-        bus_ = segments[0].address;
-        length_ = bytes;
-        memset(address_, 0, bytes);
+        if (covered != bytes) return failRegion(slot, kIOReturnUnderrun, -6);
+        slot.region = {reinterpret_cast<void *>(virtualRange.address), address, bytes};
+        memset(slot.region.cpuAddress, 0, bytes);
+        resultRegion = slot.region;
+        ++regionCount_;
         return 0;
     }
+
     void release() {
-        if (prepared_ && command_->CompleteDMA(kIODMACommandCompleteDMANoOptions) != kIOReturnSuccess) {
-            abandonForSafety();
+        for (unsigned index = 0; index < regionCount_; ++index) {
+            auto &slot = regions_[index];
+            clearRegion(slot);
+        }
+        regionCount_ = 0;
+    }
+
+    // Drop bookkeeping without releasing mappings if IOC reset failed.
+    void abandonForSafety() {
+        for (unsigned index = 0; index < regionCount_; ++index) regions_[index] = {};
+        regionCount_ = 0;
+    }
+
+private:
+    int failRegion(RegionStorage &slot, kern_return_t result, int error) {
+        os_log(OS_LOG_DEFAULT, "H200 DMA region: allocation failed status=0x%x", result);
+        clearRegion(slot);
+        return error;
+    }
+
+    static void clearRegion(RegionStorage &slot) {
+        if (slot.prepared && slot.command->CompleteDMA(kIODMACommandCompleteDMANoOptions) != kIOReturnSuccess) {
+            os_log(OS_LOG_DEFAULT, "H200 DMA: CompleteDMA failed; retaining the mapping");
+            slot = {};
             return;
         }
-        if (command_) command_->release();
-        if (memory_) memory_->release();
-        command_ = nullptr;
-        memory_ = nullptr;
-        prepared_ = false;
-        address_ = nullptr;
-        bus_ = 0;
-        length_ = 0;
+        if (slot.command) slot.command->release();
+        if (slot.memory) slot.memory->release();
+        slot = {};
     }
-    // Call when firmware may still access the mapping after a failed reset.
-    void abandonForSafety() {
-        command_ = nullptr;
-        memory_ = nullptr;
-        prepared_ = false;
-        address_ = nullptr;
-        bus_ = 0;
-        length_ = 0;
-    }
-    void *virtualAddress() const { return address_; }
-    uint64_t busAddress(const void *pointer) const {
-        if (!address_ || !pointer) return 0;
-        auto p = reinterpret_cast<uintptr_t>(pointer);
-        auto base = reinterpret_cast<uintptr_t>(address_);
-        return p >= base && p - base < length_ ? bus_ + (p - base) : 0;
-    }
-    uint64_t highAddress() const { return bus_ >> 32; }
-    size_t length() const { return length_; }
-private:
+
     IOService *device_;
-    IOBufferMemoryDescriptor *memory_ = nullptr;
-    IODMACommand *command_ = nullptr;
-    bool prepared_ = false;
-    uint8_t *address_ = nullptr;
-    uint64_t bus_ = 0;
-    size_t length_ = 0;
+    RegionStorage regions_[kMaximumRegions]{};
+    unsigned regionCount_ = 0;
 };

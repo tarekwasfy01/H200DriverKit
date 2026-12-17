@@ -18,6 +18,8 @@
 			<string>H200Driver</string>
 			<key>IOUserServerName</key>
 			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+			<key>IOUserServerOneProcess</key>
+			<true/>
 			<key>IOPCIPrimaryMatch</key>
 			<string>0x00721000</string>
 			<key>IOPCISecondaryMatch</key>

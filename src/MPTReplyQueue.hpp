@@ -78,6 +78,14 @@ public:
 
     unsigned index() const { return index_; }
 
+    uint64_t pendingDescriptor() const {
+        auto *ring = storage_.replyPostQueue();
+        const unsigned depth = storage_.postQueueDepth();
+        if (!ring || !depth || index_ >= depth) return UINT64_MAX;
+        auto *ringBytes = reinterpret_cast<volatile void *>(ring);
+        return OSReadLittleInt64(ringBytes, index_ * sizeof(uint64_t));
+    }
+
     // The IOC and its new post ring both start at zero after a confirmed reset.
     // The caller must have stopped all consumers and confirmed the IOC reset.
     void resetAfterConfirmedIOCReset() { index_ = 0; }

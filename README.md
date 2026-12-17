@@ -5,13 +5,42 @@ Experimenteller macOS-DriverKit-Treiber für Dell H200 im IT-Modus
 MPI2/SCSI-Kern aus `src/`. Die ältere KEXT-Implementierung bleibt im Repository
 für Vergleiche erhalten.
 
-**Status:** Der native x86_64-DEXT und die Host-App lassen sich bauen und lokal
-signieren. Offline-Simulationen prüfen das Protokoll. Auf dem getesteten
-Hackintosh wurde die Erweiterung aktiviert, der PCI-Zugriff jedoch vor dem
-Treiberstart mit `provider entitlements check failed` abgewiesen. Der H200
-wurde noch nicht erfolgreich initialisiert. Ein Hardwaretest kann angeschlossene
-Laufwerke unterbrechen. Vor Tests keine wichtigen oder eingebundenen
-Systemlaufwerke am H200 betreiben.
+**Hardwarestatus (2026-12-17):** Build 17 (`0.4.13`) ist auf dem Testsystem
+aktiviert. Der H200 erreicht IOC-Zustand `OPERATIONAL`, aber der erste
+CONFIG-Transport wartet bis zum Timeout auf eine verarbeitete Antwort. Es
+werden keine Laufwerke veröffentlicht. Die Logs zeigen nach 60 Sekunden
+`EVENT_NOTIFICATION transport failed`; ein echter Reply-Ring-Eintrag oder
+CONFIG-Reply wurde bislang nicht bestätigt. Das ist kein nachgewiesener
+Firmware-FAULT. Build 18 (`0.4.14`) ergänzt beim Startfehler Host-Interrupt-
+Status, Reply-Descriptor, Ringindizes, DMA-Adressen und Request-Wörter. Er ist
+gebaut, lokal signiert und in `/Applications/H200Host.app` installiert, aber
+noch nicht aktiviert oder auf Hardware ausgeführt. LaunchServices verweigert
+die Registrierung (`kLSNoExecutableErr`). Das ist ein systemweiter
+macOS-26.7.4-Trustfehler: `codesign --verify` meldet denselben
+`CSSMERR_TP_NOT_TRUSTED`-Fehler auch für Apples Terminal und Calculator;
+`spctl` meldet für Terminal einen internen Code-Signing-Fehler. WWDR G3 ist
+bereits im System-Schlüsselbund. Eine Abfrage des Login-Schlüsselbunds scheitert
+mit OSStatus 206. Daher ist der Build-18-Hardwaretest blockiert, bis macOS seine
+Signaturprüfung wiederherstellt. Backup von Build 17:
+`../work/app-backups/H200Host-before-v0.4.14-20261217-162733.app`.
+Die Offline-Suite und der DriverKit-Build bestehen.
+
+**Deactivate** sendet eine Deaktivierungsanfrage an macOS. Für v0.4.9
+akzeptierte macOS die Anfrage, verschob den Abschluss aber auf den nächsten
+Neustart. Im Log verweigerte `kernelmanagerd` das Beenden mit Code 38.
+Der Treiber erhielt keinen `Stop`-Aufruf. Bei einer erforderlichen
+Autorisierung öffnet die App die Systemeinstellungen.
+
+Der aktuelle Bring-up-Build hat Debug-Logging aktiviert. Schreibende und
+unbekannte SCSI-Befehle bleiben standardmäßig gesperrt. Trotzdem kann ein
+Hardwaretest Controller und angeschlossene Laufwerke kurz offline nehmen.
+Keine System-, EFI- oder OpenCore-Laufwerke am H200 für einen Ersttest verwenden.
+
+Der letzte Crashreport bestätigte einen Cleanup-Absturz durch
+`Cancel(nullptr)`; beide Dispatch-Source-Cancel-Aufrufe verwenden nun gültige
+No-op-Callbacks. Die Offline-Tests bestehen. Nach dem Neustart erneut
+`systemextensionsctl list`, den H200-Kernel-Log und den IORegistry-Unterbaum
+prüfen.
 
 ## Build und Prüfung
 

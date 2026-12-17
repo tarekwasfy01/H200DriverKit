@@ -19,10 +19,11 @@ struct MPTRequestSlotLayout {
     uint16_t firstNormalSMID = 0;
 
     static bool make(const MPI2_IOC_FACTS_REPLY &facts,
-                     MPTRequestSlotLayout &layout) {
+                     MPTRequestSlotLayout &layout,
+                     unsigned maxNormal = kMaximumNormalCredits) {
         layout = {};
-        const unsigned normal = facts.RequestCredit < kMaximumNormalCredits
-            ? facts.RequestCredit : kMaximumNormalCredits;
+        const unsigned normal = facts.RequestCredit < maxNormal
+            ? facts.RequestCredit : maxNormal;
         if (normal < 2 || !facts.HighPriorityCredit) return false;
 
         // FreeBSD mps assigns high-priority credits the lowest SMIDs. Reserve

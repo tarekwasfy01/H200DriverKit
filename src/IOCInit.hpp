@@ -2,6 +2,7 @@
 #pragma once
 
 #include <IOKit/IOLib.h>
+#include <os/log.h>
 #include <stdint.h>
 
 #include "MPIHandshake.hpp"
@@ -32,10 +33,18 @@ public:
         if (doorbell == UINT32_MAX ||
             (doorbell & MPI2_IOC_STATE_MASK) != MPI2_IOC_STATE_READY ||
             (doorbell & MPI2_DOORBELL_USED)) {
+            os_log(OS_LOG_DEFAULT, "H200 MPI_INIT: precondition doorbell=%08x", doorbell);
             return IOCInitResult::wrongState;
         }
-        if (queues_.allocate(facts) != 0) return IOCInitResult::queueAllocationFailed;
+        const int queueResult = queues_.allocate(facts);
+        if (queueResult != 0) {
+            os_log(OS_LOG_DEFAULT, "H200 MPI_INIT: queue allocation failed stage=%d credits=%u requestWords=%u replyWords=%u postDepth=%u",
+                queueResult, facts.RequestCredit, facts.IOCRequestFrameSize, facts.ReplyFrameSize,
+                facts.MaxReplyDescriptorPostQueueDepth);
+            return IOCInitResult::queueAllocationFailed;
+        }
         if (!queues_.addressesFit32Bits()) {
+            os_log(OS_LOG_DEFAULT, "H200 MPI_INIT: queue DMA address exceeds 32 bits");
             queues_.release();
             return IOCInitResult::queueAllocationFailed;
         }
@@ -51,6 +60,9 @@ public:
                 &request, sizeof(request), &reply, sizeof(reply), replyBytes);
             if (handshakeResult != MPIHandshakeResult::success ||
                 replyBytes < sizeof(reply) || reply.Function != MPI2_FUNCTION_IOC_INIT) {
+                os_log(OS_LOG_DEFAULT, "H200 MPI_INIT: handshake=%u replyBytes=%u function=%u doorbell=%08x",
+                    static_cast<unsigned>(handshakeResult), static_cast<unsigned>(replyBytes),
+                    reply.Function, registers_.read(MPI2_DOORBELL_OFFSET));
                 retainForRecovery_ = true;
                 return IOCInitResult::handshakeFailed;
             }
@@ -62,6 +74,9 @@ public:
             }
 
             const uint32_t state = registers_.read(MPI2_DOORBELL_OFFSET);
+            os_log(OS_LOG_DEFAULT, "H200 MPI_INIT: firmware status=%04x logInfo=%08x doorbell=%08x attempt=%u",
+                OSSwapLittleToHostInt16(reply.IOCStatus), OSSwapLittleToHostInt32(reply.IOCLogInfo),
+                state, attempt);
             if (state == UINT32_MAX ||
                 (state & MPI2_IOC_STATE_MASK) != MPI2_IOC_STATE_READY) {
                 retainForRecovery_ = true;
@@ -86,6 +101,8 @@ public:
             IOSleep(1);
         }
         if (!operational) {
+            os_log(OS_LOG_DEFAULT, "H200 MPI_INIT: operational transition timeout doorbell=%08x",
+                registers_.read(MPI2_DOORBELL_OFFSET));
             retainForRecovery_ = true;
             return IOCInitResult::transitionTimeout;
         }

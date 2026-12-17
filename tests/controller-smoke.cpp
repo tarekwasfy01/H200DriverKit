@@ -20,46 +20,72 @@ class OSObject {};
 #include "MPTTaskManagement.hpp"
 #include "SASDeviceDiscovery.hpp"
 #include "MPTControllerSession.hpp"
+#include "MPTDmaRegion.hpp"
 
 class SimDma {
+    struct Allocation { uint8_t *base = nullptr; size_t bytes = 0; uint64_t bus = 0; };
+    std::array<Allocation, 512> allocations_{};
+    unsigned allocationCount_ = 0;
     uint8_t *base_ = nullptr;
     size_t bytes_ = 0;
     bool failNext_ = false, highNext_ = false, high_ = false;
 public:
+    static constexpr bool kSeparateRegions = false;
     static constexpr uint64_t busBase = 0x100000;
     ~SimDma() { release(); }
     void failNextAllocation() { failNext_ = true; }
     void highNextAllocation() { highNext_ = true; }
-    int allocate(size_t bytes, size_t alignment, uint64_t) {
+    int allocateRegion(size_t bytes, size_t alignment, uint64_t, MPTDmaRegion &region) {
         if (failNext_) { failNext_ = false; return -1; }
-        if (base_ || posix_memalign(reinterpret_cast<void **>(&base_), alignment, bytes)) return -1;
+        if (allocationCount_ == allocations_.size()) return -1;
+        void *memory = nullptr;
+        if (posix_memalign(&memory, alignment, bytes)) return -1;
+        auto *base = static_cast<uint8_t *>(memory);
+        memset(base, 0, bytes);
+        const uint64_t bus = busBase + static_cast<uint64_t>(allocationCount_) * 0x100000;
+        allocations_[allocationCount_++] = {base, bytes, bus};
+        region = {base, bus, bytes};
+        return 0;
+    }
+    int allocate(size_t bytes, size_t alignment, uint64_t limit) {
+        MPTDmaRegion region{};
+        if (allocateRegion(bytes, alignment, limit, region) != 0) return -1;
+        base_ = static_cast<uint8_t *>(region.cpuAddress);
+        bytes_ = region.length;
         high_ = highNext_;
         highNext_ = false;
-        bytes_ = bytes;
-        memset(base_, 0, bytes_);
         return 0;
     }
     void abandonForSafety() { release(); } // Simulation has no live DMA.
-    void release() { free(base_); base_ = nullptr; bytes_ = 0; high_ = false; }
+    void release() {
+        for (auto &allocation : allocations_) { free(allocation.base); allocation = {}; }
+        allocationCount_ = 0; base_ = nullptr; bytes_ = 0; high_ = false;
+    }
     void *virtualAddress() const { return base_; }
     uint64_t highAddress() const { return high_ ? 1 : 0; }
     uint64_t busAddress(const void *p) const {
-        if (!p || !base_) return 0;
+        if (!p) return 0;
         auto address = reinterpret_cast<uintptr_t>(p);
-        auto start = reinterpret_cast<uintptr_t>(base_);
-        if (address < start || address - start >= bytes_) return 0;
-        return busBase + address - start;
+        for (const auto &allocation : allocations_) {
+            auto start = reinterpret_cast<uintptr_t>(allocation.base);
+            if (allocation.base && address >= start && address - start < allocation.bytes)
+                return allocation.bus + address - start;
+        }
+        return 0;
     }
     void *resolve(uint64_t address, size_t bytes) const {
-        if (!base_ || address < busBase || address - busBase > bytes_ ||
-            bytes > bytes_ - (address - busBase)) return nullptr;
-        return base_ + address - busBase;
+        for (const auto &allocation : allocations_)
+            if (allocation.base && address >= allocation.bus && address - allocation.bus <= allocation.bytes &&
+                bytes <= allocation.bytes - (address - allocation.bus))
+                return allocation.base + address - allocation.bus;
+        return nullptr;
     }
 };
 
-class SimIOC {
-    SimDma &dma_;
-    MPTQueues<SimDma> *queues_;
+template <class Dma>
+class SimulatedController {
+    Dma &dma_;
+    MPTQueues<Dma> *queues_;
     enum class Phase { idle, input, output, done } phase_ = Phase::idle;
     uint32_t state_ = MPI2_IOC_STATE_READY, status_ = 0, low_ = 0;
     unsigned expected_ = 0, outIndex_ = 0, producer_ = 0, replySlot_ = 0;
@@ -85,11 +111,11 @@ class SimIOC {
             MPI2_IOC_FACTS_REPLY reply{};
             reply.MsgLength = sizeof(reply) / 4;
             reply.Function = MPI2_FUNCTION_IOC_FACTS;
-            reply.RequestCredit = 32;
+            reply.RequestCredit = Dma::kSeparateRegions ? 2879 : 32;
             reply.HighPriorityCredit = 4;
-            reply.IOCRequestFrameSize = 64;
+            reply.IOCRequestFrameSize = Dma::kSeparateRegions ? 32 : 64;
             reply.ReplyFrameSize = 32;
-            reply.MaxReplyDescriptorPostQueueDepth = 128;
+            reply.MaxReplyDescriptorPostQueueDepth = Dma::kSeparateRegions ? 65520 : 128;
             reply.MaxChainDepth = 1;
             reply.FWVersion.Struct.Major = 20;
             respond(reply);
@@ -99,6 +125,8 @@ class SimIOC {
             assert(input_.size() * 4 == sizeof(request));
             memcpy(&request, input_.data(), sizeof(request));
             assert(request.SystemRequestFrameSize == queues_->requestFrameSizeWords());
+            assert(dma_.resolve(request.SystemRequestFrameBaseAddress.Low + request.SystemRequestFrameSize * 4,
+                                request.SystemRequestFrameSize * 4) == queues_->requestFrame(1));
             assert(request.ReplyDescriptorPostQueueAddress.Low == queues_->postAddress());
             assert(request.ReplyFreeQueueAddress.Low == queues_->freeAddress());
             MPI2_IOC_INIT_REPLY reply{};
@@ -299,8 +327,8 @@ class SimIOC {
         postDescriptor(MPI2_RPY_DESCRIPT_FLAGS_SCSI_IO_SUCCESS, smid);
     }
 public:
-    SimIOC(SimDma &dma, MPTQueues<SimDma> &queues) : dma_(dma), queues_(&queues) {}
-    void bindQueues(MPTQueues<SimDma> &queues) { queues_ = &queues; }
+    SimulatedController(Dma &dma, MPTQueues<Dma> &queues) : dma_(dma), queues_(&queues) {}
+    void bindQueues(MPTQueues<Dma> &queues) { queues_ = &queues; }
     void replaceSecondDevice() { replaceSecond_ = true; }
     void emitDiscoveryEvent() {
         struct Event {
@@ -384,8 +412,74 @@ public:
     void pauseOneMillisecond() {}
 };
 
+using SimIOC = SimulatedController<SimDma>;
+
 struct Segment { uint64_t fIOVMAddr; uint64_t fLength; };
+class SeparateSimDma : public SimDma {
+public:
+    static constexpr bool kSeparateRegions = true;
+};
+
 int main() {
+    {
+        SeparateSimDma dma;
+        MPTQueues<SeparateSimDma> queues(dma);
+        MPI2_IOC_FACTS_REPLY facts{};
+        facts.RequestCredit = 2879;
+        facts.HighPriorityCredit = 4;
+        facts.IOCRequestFrameSize = 32;
+        facts.ReplyFrameSize = 32;
+        facts.MaxReplyDescriptorPostQueueDepth = 65520;
+        assert(queues.allocate(facts) == 0);
+        MPI2_IOC_INIT_REQUEST init{};
+        queues.prepareInit(facts, init);
+        const auto frameBytes = queues.requestFrameSizeBytes();
+        const auto lastSMID = queues.requestSlotCount();
+        assert((lastSMID + 1) * frameBytes == 4096);
+        assert(!queues.requestFrame(0));
+        assert(dma.resolve(init.SystemRequestFrameBaseAddress.Low + lastSMID * frameBytes,
+                           frameBytes) == queues.requestFrame(lastSMID));
+        auto *entries = static_cast<uint32_t *>(dma.resolve(
+            init.ReplyFreeQueueAddress.Low, queues.freeQueueDepth() * sizeof(uint32_t)));
+        assert(entries && dma.resolve(init.ReplyDescriptorPostQueueAddress.Low,
+               queues.postQueueDepth() * sizeof(uint64_t)) == queues.replyPostQueue());
+        assert(entries[1] != entries[0] + queues.replyFrameSizeBytes());
+        for (unsigned index = 0; index < queues.freeQueueDepth(); ++index) {
+            void *frame = nullptr;
+            assert(queues.resolveReplyFrame(entries[index], frame));
+            assert(frame == dma.resolve(entries[index], queues.replyFrameSizeBytes()));
+            assert(!queues.resolveReplyFrame(entries[index] + 1, frame));
+        }
+        for (unsigned smid = 1; smid <= lastSMID; ++smid) {
+            assert(dma.resolve(queues.senseBufferAddress(smid), queues.senseBufferSize()) == queues.senseBuffer(smid));
+            assert(dma.resolve(queues.chainBufferAddress(smid), queues.chainBufferSize()) == queues.chainBuffer(smid));
+            assert(dma.resolve(queues.configBufferAddress(smid), queues.configBufferSize()) == queues.configBuffer(smid));
+        }
+        queues.release();
+        assert(!dma.resolve(init.SystemRequestFrameBaseAddress.Low, frameBytes));
+        SimulatedController<SeparateSimDma> ioc(dma, queues);
+        MPTControllerSession<decltype(ioc), SeparateSimDma> session(ioc, dma);
+        ioc.bindQueues(session.queues());
+        assert(session.start() == MPTSessionResult::success);
+        assert(session.targets()[1].eligibleSCSITarget());
+        assert(session.targets()[2].eligibleSCSITarget());
+        assert(session.stopAfterQuiesce());
+        assert(session.start() == MPTSessionResult::success);
+        assert(session.stopAfterQuiesce());
+        puts("PASS separate DMA regions, IOC_INIT, SAS discovery, reset and restart with H200 parameters");
+    }
+    {
+        SimDma dma;
+        MPTDmaRegion requestRing{}, replyRing{};
+        assert(dma.allocateRegion(2048, 16, UINT32_MAX, requestRing) == 0);
+        assert(dma.allocateRegion(1024, 16, UINT32_MAX, replyRing) == 0);
+        assert(requestRing.valid() && replyRing.valid());
+        assert(requestRing.deviceAddress != replyRing.deviceAddress);
+        assert(dma.busAddress(requestRing.cpuAddress) == requestRing.deviceAddress);
+        assert(dma.busAddress(replyRing.cpuAddress) == replyRing.deviceAddress);
+        assert(dma.resolve(requestRing.deviceAddress, requestRing.length) == requestRing.cpuAddress);
+        assert(dma.resolve(replyRing.deviceAddress, replyRing.length) == replyRing.cpuAddress);
+    }
     {
         SimDma dma;
         MPTQueues<SimDma> initialQueues(dma);

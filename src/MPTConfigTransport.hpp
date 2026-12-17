@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <os/log.h>
 
 #include "MPTCommandSlots.hpp"
 #include "MPTQueues.hpp"
@@ -55,17 +56,35 @@ public:
             events.EventMasks[i] = OSSwapHostToLittleInt32(mask[i]);
         MPI2_EVENT_NOTIFICATION_REPLY eventReply{};
         if (!executeBytes(&events, sizeof(events), &eventReply, sizeof(eventReply),
-                          MPI2_FUNCTION_EVENT_NOTIFICATION)) return false;
-        if ((OSSwapLittleToHostInt16(eventReply.IOCStatus) & MPI2_IOCSTATUS_MASK) !=
-            MPI2_IOCSTATUS_SUCCESS) return false;
+                          MPI2_FUNCTION_EVENT_NOTIFICATION)) {
+            os_log(OS_LOG_DEFAULT, "H200 discovery: EVENT_NOTIFICATION transport failed");
+            return false;
+        }
+        const uint16_t eventStatus = OSSwapLittleToHostInt16(eventReply.IOCStatus) &
+                                     MPI2_IOCSTATUS_MASK;
+        if (eventStatus != MPI2_IOCSTATUS_SUCCESS) {
+            os_log(OS_LOG_DEFAULT, "H200 discovery: EVENT_NOTIFICATION IOCStatus=%04x logInfo=%08x",
+                eventStatus, OSSwapLittleToHostInt32(eventReply.IOCLogInfo));
+            return false;
+        }
 
         MPI2_PORT_ENABLE_REQUEST port{};
         port.Function = MPI2_FUNCTION_PORT_ENABLE;
         MPI2_PORT_ENABLE_REPLY portReply{};
-        return executeBytes(&port, sizeof(port), &portReply, sizeof(portReply),
-                            MPI2_FUNCTION_PORT_ENABLE) &&
-            (OSSwapLittleToHostInt16(portReply.IOCStatus) & MPI2_IOCSTATUS_MASK) ==
-                MPI2_IOCSTATUS_SUCCESS && !poisoned_;
+        if (!executeBytes(&port, sizeof(port), &portReply, sizeof(portReply),
+                          MPI2_FUNCTION_PORT_ENABLE)) {
+            os_log(OS_LOG_DEFAULT, "H200 discovery: PORT_ENABLE transport failed");
+            return false;
+        }
+        const uint16_t portStatus = OSSwapLittleToHostInt16(portReply.IOCStatus) &
+                                    MPI2_IOCSTATUS_MASK;
+        if (portStatus != MPI2_IOCSTATUS_SUCCESS || poisoned_) {
+            os_log(OS_LOG_DEFAULT, "H200 discovery: PORT_ENABLE IOCStatus=%04x logInfo=%08x poisoned=%u",
+                portStatus, OSSwapLittleToHostInt32(portReply.IOCLogInfo), poisoned_);
+            return false;
+        }
+        os_log(OS_LOG_DEFAULT, "H200 discovery: PORT_ENABLE accepted; awaiting SAS_DISCOVERY event");
+        return true;
     }
 
     bool waitForDiscovery(unsigned timeoutMs) {
@@ -114,6 +133,8 @@ public:
             poisoned_ = true;
             return false;
         }
+        os_log(OS_LOG_DEFAULT, "H200 discovery: event drain timeout complete=%u ack=%u pending=%u",
+            discoveryComplete_, eventAckInFlight_, pendingAcks_.count());
         poisoned_ = true;
         return false;
     }
@@ -182,12 +203,18 @@ public:
                                       MPI2_IOCSTATUS_MASK;
         if (headerStatus != MPI2_IOCSTATUS_SUCCESS || reply.ExtPageType != pageType ||
             reply.Header.PageVersion < pageVersion) {
+            os_log(OS_LOG_DEFAULT, "H200 CONFIG: page header rejected type=%u requestedVersion=%u replyVersion=%u IOCStatus=%04x IOCLogInfo=%08x",
+                pageType, pageVersion, reply.Header.PageVersion, headerStatus,
+                OSSwapLittleToHostInt32(reply.IOCLogInfo));
             return MPTConfigPageResult::failure;
         }
 
         const uint16_t pageWords = OSSwapLittleToHostInt16(reply.ExtPageLength);
-        if (!MPTConfigPageFits(pageWords, queues_.configBufferSize(), outputCapacity))
+        if (!MPTConfigPageFits(pageWords, queues_.configBufferSize(), outputCapacity)) {
+            os_log(OS_LOG_DEFAULT, "H200 CONFIG: invalid page length words=%u dmaBytes=%zu outputBytes=%zu type=%u",
+                pageWords, queues_.configBufferSize(), outputCapacity, pageType);
             return MPTConfigPageResult::failure;
+        }
         const size_t pageBytes = static_cast<size_t>(pageWords) * 4;
 
         void *pageBuffer = queues_.configBuffer(lastSMID_);
@@ -224,7 +251,12 @@ public:
         if (MPTIsSASDeviceEnumerationEnd(readStatus, pageType, pageAddress)) {
             return MPTConfigPageResult::endOfEnumeration;
         }
-        if (readStatus != MPI2_IOCSTATUS_SUCCESS) return MPTConfigPageResult::failure;
+        if (readStatus != MPI2_IOCSTATUS_SUCCESS) {
+            os_log(OS_LOG_DEFAULT, "H200 CONFIG: page read rejected type=%u address=%08x IOCStatus=%04x IOCLogInfo=%08x",
+                pageType, pageAddress, readStatus,
+                OSSwapLittleToHostInt32(reply.IOCLogInfo));
+            return MPTConfigPageResult::failure;
+        }
         memcpy(output, pageBuffer, outputCapacity);
         return MPTConfigPageResult::success;
     }
@@ -312,6 +344,8 @@ private:
                 registers_.write(MPI2_REPLY_FREE_HOST_INDEX_OFFSET,
                                  queues_.freeQueueIndex());
                 if (completion.smid != smid || !responseCopied) {
+                    os_log(OS_LOG_DEFAULT, "H200 CONFIG: reply mismatch expectedSMID=%u actualSMID=%u copied=%u function=%u",
+                        smid, completion.smid, responseCopied, expectedFunction);
                     poisoned_ = true;
                     return false;
                 }
@@ -320,6 +354,12 @@ private:
                 if (replyBytes[3] != expectedFunction || messageBytes < replyCapacity ||
                     messageBytes > queues_.replyFrameSizeBytes() ||
                     slots_.taskForSMID(smid) != this) {
+                    const auto *header = static_cast<const MPI2_CONFIG_REPLY *>(reply);
+                    os_log(OS_LOG_DEFAULT, "H200 CONFIG: malformed reply expectedFunction=%u actualFunction=%u bytes=%zu required=%zu frame=%u IOCStatus=%04x logInfo=%08x",
+                        expectedFunction, replyBytes[3], messageBytes, replyCapacity,
+                        queues_.replyFrameSizeBytes(),
+                        OSSwapLittleToHostInt16(header->IOCStatus) & MPI2_IOCSTATUS_MASK,
+                        OSSwapLittleToHostInt32(header->IOCLogInfo));
                     // The descriptor alone cannot establish that the IOC
                     // completed this request. Keep its slot until reset.
                     poisoned_ = true;
@@ -340,6 +380,8 @@ private:
 
         // The IOC may still DMA into the request or page buffer. Do not free
         // the SMID or its backing memory; require controller reset recovery.
+        os_log(OS_LOG_DEFAULT, "H200 CONFIG: request timeout function=%u smid=%u",
+            expectedFunction, smid);
         poisoned_ = true;
         return false;
     }

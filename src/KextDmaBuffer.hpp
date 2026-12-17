@@ -11,6 +11,7 @@
 // are not necessarily bus addresses on a macOS host with an IOMMU.
 class KextDmaBuffer {
 public:
+    static constexpr bool kSeparateRegions = false;
     KextDmaBuffer() = default;
     KextDmaBuffer(const KextDmaBuffer &) = delete;
     KextDmaBuffer &operator=(const KextDmaBuffer &) = delete;

@@ -1,5 +1,7 @@
 # H200-Treiber: Statusmatrix und Abarbeitung
 
+**Historische KEXT-Matrix:** Dieses Dokument beschreibt den älteren KEXT-Prototyp und ist nicht der aktuelle DriverKit-/System-Extension-Status. Für den gegenwärtigen Stand siehe [README](../README.md). Angaben zu EFI-Mounts und Aktivierung weiter unten stammen aus dem damaligen KEXT-Arbeitsstand.
+
 Stand: 2026-12-15. Zielhardware ist die ermittelte Dell-Karte `1000:0072`, Subsystem `1028:1f1c` (SAS2008, MPI-2, IT-Modus), unter Intel-macOS. Der Quellstand ist ein experimenteller x86_64-Kext. „Build-geprüft“ bedeutet SDK-/Link-/Simulatorprüfung, nicht erfolgreiche Hardwarefunktion.
 
 ## Letzter Upstream-Abgleich
