@@ -67,12 +67,18 @@ static uint64_t writableAddressProperty(H200Driver *driver) {
 }
 
 bool H200Driver::init() {
-    if (!super::init()) return false;
+    os_log(OS_LOG_DEFAULT, "H200: init entered");
+    if (!super::init()) {
+        os_log(OS_LOG_DEFAULT, "H200: superclass init failed");
+        return false;
+    }
     ivars = static_cast<H200Driver_IVars *>(IOMallocZero(sizeof(H200Driver_IVars)));
+    os_log(OS_LOG_DEFAULT, "H200: init ivars=%{public}s", ivars ? "allocated" : "allocation failed");
     return ivars != nullptr;
 }
 
 void H200Driver::free() {
+    os_log(OS_LOG_DEFAULT, "H200: free entered ivars=%{public}s", ivars ? "present" : "null");
     if (ivars) {
         // Stop() must have quiesced the device before freeing its state.
         if (ivars->state) os_log(OS_LOG_DEFAULT, "H200: state retained after incomplete stop");
@@ -83,6 +89,7 @@ void H200Driver::free() {
 }
 
 kern_return_t IMPL(H200Driver, Start) {
+    os_log(OS_LOG_DEFAULT, "H200: Start entered; dispatching superclass Start");
     const kern_return_t result = Start(provider, SUPERDISPATCH);
     os_log(OS_LOG_DEFAULT, "H200: superclass Start returned 0x%x", result);
     return result;
@@ -170,6 +177,7 @@ static void completeQuiescedTasks(H200DriverState *state, H200Driver *owner) {
 }
 
 kern_return_t IMPL(H200Driver, SetPowerState) {
+    os_log(OS_LOG_DEFAULT, "H200: SetPowerState entered flags=%08x", powerFlags);
     auto *state = ivars ? ivars->state : nullptr;
     if (state && state->started && powerFlags != kIOServicePowerCapabilityOn) {
         state->started = false;
@@ -218,7 +226,9 @@ kern_return_t IMPL(H200Driver, SetPowerState) {
         }
         state->sleeping = false;
     }
-    return SetPowerState(powerFlags, SUPERDISPATCH);
+    const kern_return_t result = SetPowerState(powerFlags, SUPERDISPATCH);
+    os_log(OS_LOG_DEFAULT, "H200: superclass SetPowerState returned 0x%x", result);
+    return result;
 }
 
 // The framework must receive every required constraint before controller
@@ -396,13 +406,21 @@ kern_return_t IMPL(H200Driver, UserInitializeController) {
 
 kern_return_t IMPL(H200Driver, UserStartController) {
     auto *state = ivars ? ivars->state : nullptr;
+    os_log(OS_LOG_DEFAULT, "H200: UserStartController entered state=%{public}s running=%u",
+        state ? "present" : "null", state && state->session.running());
     if (!state || !state->session.running()) return kIOReturnNotReady;
     // The framework creates targets on AuxiliaryQueue. Install a dedicated queue
     // before issuing synchronous target creation requests.
     kern_return_t ret = IODispatchQueue::Create("H200Auxiliary", 0, 0, &state->auxiliary);
-    if (ret != kIOReturnSuccess) return ret;
+    if (ret != kIOReturnSuccess) {
+        os_log(OS_LOG_DEFAULT, "H200: auxiliary queue creation failed 0x%x", ret);
+        return ret;
+    }
     ret = SetDispatchQueue("AuxiliaryQueue", state->auxiliary);
-    if (ret != kIOReturnSuccess) return ret;
+    if (ret != kIOReturnSuccess) {
+        os_log(OS_LOG_DEFAULT, "H200: auxiliary queue binding failed 0x%x", ret);
+        return ret;
+    }
     IODispatchQueue *queue = nullptr;
     ret = CopyDispatchQueue(kIOServiceDefaultQueueName, &queue);
     if (ret == kIOReturnSuccess) ret = IOTimerDispatchSource::Create(queue, &state->timer);
@@ -412,14 +430,23 @@ kern_return_t IMPL(H200Driver, UserStartController) {
     if (ret == kIOReturnSuccess) ret = state->timer->SetEnableWithCompletion(true, nullptr);
     if (ret == kIOReturnSuccess) ret = state->timer->WakeAtTime(kIOTimerClockUptimeRaw,
         clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 1000000000ULL, 0);
-    if (ret != kIOReturnSuccess) return ret;
+    if (ret != kIOReturnSuccess) {
+        os_log(OS_LOG_DEFAULT, "H200: timer setup failed 0x%x", ret);
+        return ret;
+    }
     ret = state->interrupt->SetEnableWithCompletion(true, nullptr);
-    if (ret != kIOReturnSuccess) return ret;
+    if (ret != kIOReturnSuccess) {
+        os_log(OS_LOG_DEFAULT, "H200: interrupt enable failed 0x%x", ret);
+        return ret;
+    }
     state->registers.write(MPI2_HOST_INTERRUPT_MASK_OFFSET,
         UINT32_MAX & ~static_cast<uint32_t>(MPI2_HIM_REPLY_INT_MASK));
     state->started = true;
     OSDictionary *properties = OSDictionary::withCapacity(1);
-    if (!properties) return kIOReturnNoMemory;
+    if (!properties) {
+        os_log(OS_LOG_DEFAULT, "H200: target property allocation failed");
+        return kIOReturnNoMemory;
+    }
     for (unsigned id = 1; id < 128; ++id) {
         if (!state->session.targets()[id].eligibleSCSITarget()) continue;
         ret = UserCreateTargetForID(id, properties);
@@ -429,6 +456,7 @@ kern_return_t IMPL(H200Driver, UserStartController) {
         }
     }
     properties->release();
+    os_log(OS_LOG_DEFAULT, "H200: UserStartController returned 0x%x", ret);
     return ret;
 }
 
