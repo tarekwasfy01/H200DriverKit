@@ -188,6 +188,7 @@ static bool reconcileTargets(H200Driver *owner, H200DriverState *state,
         return false;
     }
     owner->retain(); // held until the final AuxiliaryQueue callback completes
+    os_log(OS_LOG_DEFAULT, "H200: target reconciliation queued operations=%u", operationCount);
     for (unsigned index = 0; index < operationCount; ++index) {
         uint32_t request = operations[index];
         if (index + 1 == operationCount) request |= 0x40000000U;
@@ -550,9 +551,8 @@ void IMPL(H200Driver, AsyncCreateTargetForID) {
         if (destroy) {
             result = UserDestroyTargetForID(id);
         } else {
-            OSDictionary *properties = OSDictionary::withCapacity(1);
-            result = properties ? UserCreateTargetForID(id, properties) : kIOReturnNoMemory;
-            if (properties) properties->release();
+            // Apple documents NULL as a valid target-property dictionary.
+            result = UserCreateTargetForID(id, nullptr);
         }
     }
     if (result != kIOReturnSuccess) {
@@ -615,7 +615,13 @@ void IMPL(H200Driver, TimerOccurred) {
             SASDeviceRecord previous[128];
             memcpy(previous, state->session.targets(), sizeof(previous));
             state->topologyChanged = false;
-            if (!state->session.refreshTopologyAfterDrain()) {
+            const uint64_t rescanStartedAt = H200Uptime();
+            os_log(OS_LOG_DEFAULT, "H200 phase=CONFIG rescan start");
+            const bool rescanSucceeded = state->session.refreshTopologyAfterDrain();
+            os_log(OS_LOG_DEFAULT, "H200 phase=CONFIG rescan %s duration_ms=%llu",
+                rescanSucceeded ? "done" : "failed",
+                static_cast<unsigned long long>((H200Uptime() - rescanStartedAt) / 1000000ULL));
+            if (!rescanSucceeded) {
                 stopOnFault(state, this, "topology discovery failed");
                 return;
             }
