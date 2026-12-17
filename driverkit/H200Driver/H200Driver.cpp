@@ -4,10 +4,8 @@
 #include <DriverKit/IOReturn.h>
 #include <DriverKit/OSDictionary.h>
 #include <DriverKit/OSBoolean.h>
-#include <DriverKit/OSString.h>
 #include <DriverKit/OSNumber.h>
 #include <DriverKit/IOKitKeys.h>
-#include "MPTWriteAuthorization.hpp"
 #include <DriverKit/IODispatchQueue.h>
 #include <DriverKit/IOInterruptDispatchSource.h>
 #include <DriverKit/IOTimerDispatchSource.h>
@@ -16,7 +14,21 @@
 #include "MPTTaskManagementLease.hpp"
 #include <os/log.h>
 #include <new>
+#include <atomic>
 #include "DriverKitScsiTasks.hpp"
+
+static uint64_t H200Uptime() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+struct H200PhaseTimer {
+    const char *name;
+    uint64_t startedAt;
+    explicit H200PhaseTimer(const char *phase) : name(phase), startedAt(H200Uptime()) {
+        os_log(OS_LOG_DEFAULT, "H200 phase=%{public}s enter", name);
+    }
+    ~H200PhaseTimer() {
+        os_log(OS_LOG_DEFAULT, "H200 phase=%{public}s return duration_ms=%llu", name,
+            static_cast<unsigned long long>((H200Uptime() - startedAt) / 1000000ULL));
+    }
+};
 
 struct H200DriverState {
     IOPCIDevice *pci;
@@ -26,11 +38,15 @@ struct H200DriverState {
     DriverKitScsiTasks tasks;
     IOInterruptDispatchSource *interrupt = nullptr;
     OSAction *interruptAction = nullptr;
+    IODispatchQueue *interruptQueue = nullptr;
     IOTimerDispatchSource *timer = nullptr;
     OSAction *timerAction = nullptr;
+    OSAction *targetAction = nullptr;
     MPTTaskManagementLease management;
     bool topologyChanged = false;
+    bool topologyEnumerated = false;
     uint64_t topologyChangeTime = 0;
+    uint64_t discoveryStartTime = 0;
     IODispatchQueue *auxiliary = nullptr;
     bool opened = false;
     bool commandChanged = false;
@@ -38,12 +54,16 @@ struct H200DriverState {
     bool started = false;
     bool sleeping = false;
     bool debug = false;
-    uint64_t writableSASAddress = 0;
     uint32_t nextTaskID = 0;
     explicit H200DriverState(IOPCIDevice *device)
         : pci(device), dma(device), session(registers, dma), tasks(session) {}
 };
-struct H200Driver_IVars { H200DriverState *state; };
+struct H200Driver_IVars {
+    std::atomic<H200DriverState *> state{nullptr};
+    std::atomic<bool> reconcileInFlight{false};
+    std::atomic<bool> reconcileFailed{false};
+    std::atomic<bool> stopping{false};
+};
 
 static bool enabledProperty(H200Driver *driver, const char *name) {
     OSContainer *property = nullptr;
@@ -54,18 +74,6 @@ static bool enabledProperty(H200Driver *driver, const char *name) {
     return enabled;
 }
 
-static uint64_t writableAddressProperty(H200Driver *driver) {
-    OSContainer *property = nullptr;
-    IORegistryPlaneName plane = "IOService";
-    uint64_t address = 0;
-    if (driver->SearchProperty("H200WritableSASAddress", plane, 0, &property) == kIOReturnSuccess) {
-        auto *string = OSDynamicCast(OSString, property);
-        if (string) address = MPTParseWritableSASAddress(string->getCStringNoCopy(), string->getLength());
-    }
-    if (property) property->release();
-    return address;
-}
-
 bool H200Driver::init() {
     os_log(OS_LOG_DEFAULT, "H200: init entered");
     if (!super::init()) {
@@ -73,6 +81,7 @@ bool H200Driver::init() {
         return false;
     }
     ivars = static_cast<H200Driver_IVars *>(IOMallocZero(sizeof(H200Driver_IVars)));
+    if (ivars) new (ivars) H200Driver_IVars();
     os_log(OS_LOG_DEFAULT, "H200: init ivars=%{public}s", ivars ? "allocated" : "allocation failed");
     return ivars != nullptr;
 }
@@ -82,6 +91,7 @@ void H200Driver::free() {
     if (ivars) {
         // Stop() must have quiesced the device before freeing its state.
         if (ivars->state) os_log(OS_LOG_DEFAULT, "H200: state retained after incomplete stop");
+        ivars->~H200Driver_IVars();
         IOFree(ivars, sizeof(H200Driver_IVars));
         ivars = nullptr;
     }
@@ -89,9 +99,11 @@ void H200Driver::free() {
 }
 
 kern_return_t IMPL(H200Driver, Start) {
-    os_log(OS_LOG_DEFAULT, "H200: Start entered; dispatching superclass Start");
+    const uint64_t startedAt = H200Uptime();
+    os_log(OS_LOG_DEFAULT, "H200 phase=Start enter");
     const kern_return_t result = Start(provider, SUPERDISPATCH);
-    os_log(OS_LOG_DEFAULT, "H200: superclass Start returned 0x%x", result);
+    os_log(OS_LOG_DEFAULT, "H200 phase=Start return status=0x%x duration_ms=%llu", result,
+        static_cast<unsigned long long>((H200Uptime() - startedAt) / 1000000ULL));
     return result;
 }
 
@@ -120,7 +132,9 @@ static void destroyState(H200DriverState *state, H200Driver *owner) {
         state->registers.write(MPI2_HOST_INTERRUPT_MASK_OFFSET, UINT32_MAX);
     cancelSource(state->timer, state->timerAction);
     cancelSource(state->interrupt, state->interruptAction);
+    if (state->targetAction) state->targetAction->release();
     if (state->auxiliary) state->auxiliary->release();
+    if (state->interruptQueue) state->interruptQueue->release();
     if (!state->session.stopAfterQuiesce()) {
         // Never free queues or complete framework buffers while DMA may run.
         os_log(OS_LOG_DEFAULT, "H200: IOC reset unconfirmed; retaining DMA state");
@@ -138,7 +152,8 @@ static void destroyState(H200DriverState *state, H200Driver *owner) {
 
 kern_return_t IMPL(H200Driver, Stop) {
     os_log(OS_LOG_DEFAULT, "H200: Stop entered");
-    auto *state = ivars ? ivars->state : nullptr;
+    if (ivars) ivars->stopping.store(true);
+    auto *state = ivars ? ivars->state.load() : nullptr;
     if (ivars) ivars->state = nullptr;
     destroyState(state, this);
     const auto result = Stop(provider, SUPERDISPATCH);
@@ -150,24 +165,35 @@ kern_return_t IMPL(H200Driver, Stop) {
 static bool reconcileTargets(H200Driver *owner, H200DriverState *state,
                              const SASDeviceRecord previous[128]) {
     const auto *current = state->session.targets();
+    uint32_t operations[254]{};
+    unsigned operationCount = 0;
     for (unsigned id = 1; id < 128; ++id) {
         if (previous[id].eligibleSCSITarget() &&
-            (!current[id].eligibleSCSITarget() || previous[id].sasAddress != current[id].sasAddress) &&
-            owner->UserDestroyTargetForID(id) != kIOReturnSuccess) return false;
+            (!current[id].eligibleSCSITarget() || previous[id].sasAddress != current[id].sasAddress))
+            operations[operationCount++] = 0x80000000U | id;
     }
-    OSDictionary *properties = OSDictionary::withCapacity(1);
-    if (!properties) return false;
-    bool ok = true;
     for (unsigned id = 1; id < 128; ++id) {
         if (current[id].eligibleSCSITarget() &&
-            (!previous[id].eligibleSCSITarget() || previous[id].sasAddress != current[id].sasAddress) &&
-            owner->UserCreateTargetForID(id, properties) != kIOReturnSuccess) {
-            ok = false;
-            break;
-        }
+            (!previous[id].eligibleSCSITarget() || previous[id].sasAddress != current[id].sasAddress))
+            operations[operationCount++] = id;
     }
-    properties->release();
-    return ok;
+    if (!operationCount) return true;
+    auto *driverIvars = owner->ivars;
+    bool expected = false;
+    if (!driverIvars || !driverIvars->reconcileInFlight.compare_exchange_strong(expected, true)) return false;
+    driverIvars->reconcileFailed.store(false);
+    auto *action = state->targetAction;
+    if (!action) {
+        driverIvars->reconcileInFlight.store(false);
+        return false;
+    }
+    owner->retain(); // held until the final AuxiliaryQueue callback completes
+    for (unsigned index = 0; index < operationCount; ++index) {
+        uint32_t request = operations[index];
+        if (index + 1 == operationCount) request |= 0x40000000U;
+        owner->AsyncTargetEventHandler(action, request);
+    }
+    return true;
 }
 
 static void completeQuiescedTasks(H200DriverState *state, H200Driver *owner) {
@@ -178,7 +204,7 @@ static void completeQuiescedTasks(H200DriverState *state, H200Driver *owner) {
 
 kern_return_t IMPL(H200Driver, SetPowerState) {
     os_log(OS_LOG_DEFAULT, "H200: SetPowerState entered flags=%08x", powerFlags);
-    auto *state = ivars ? ivars->state : nullptr;
+    auto *state = ivars ? ivars->state.load() : nullptr;
     if (state && state->started && powerFlags != kIOServicePowerCapabilityOn) {
         state->started = false;
         state->registers.write(MPI2_HOST_INTERRUPT_MASK_OFFSET, UINT32_MAX);
@@ -200,13 +226,13 @@ kern_return_t IMPL(H200Driver, SetPowerState) {
             doorbell != UINT32_MAX && !(doorbell & MPI2_DOORBELL_USED) &&
             (doorbell & MPI2_IOC_STATE_MASK) == MPI2_IOC_STATE_READY &&
             ((doorbell & MPI2_DOORBELL_WHO_INIT_MASK) >> MPI2_DOORBELL_WHO_INIT_SHIFT) != MPI2_WHOINIT_PCI_PEER) {
-            SASDeviceRecord previous[128];
-            memcpy(previous, state->session.targets(), sizeof(previous));
             state->pci->ConfigurationWrite16(4, command | 0x0006);
             state->topologyChanged = false;
-            bool ok = state->session.start(true) == MPTSessionResult::success;
-            if (ok) ok = reconcileTargets(this, state, previous);
+            bool ok = state->session.start(true, true) == MPTSessionResult::success;
             if (ok) {
+                state->topologyEnumerated = false;
+                state->topologyChanged = false;
+                state->discoveryStartTime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 state->registers.write(MPI2_HOST_INTERRUPT_MASK_OFFSET,
                     UINT32_MAX & ~static_cast<uint32_t>(MPI2_HIM_REPLY_INT_MASK));
                 state->started = true;
@@ -256,6 +282,7 @@ static OSDictionary *makeHBAConstraints() {
 }
 
 kern_return_t IMPL(H200Driver, UserInitializeController) {
+    H200PhaseTimer phase("UserInitializeController");
     os_log(OS_LOG_DEFAULT, "H200: UserInitializeController entered bringup=%u facts=%u",
         enabledProperty(this, "H200EnableControllerBringup"),
         enabledProperty(this, "H200EnableIOCFacts"));
@@ -282,6 +309,11 @@ kern_return_t IMPL(H200Driver, UserInitializeController) {
     void *memory = IOMallocZero(sizeof(H200DriverState));
     if (!memory) { pci->Close(this); return kIOReturnNoMemory; }
     auto *state = new (memory) H200DriverState(pci);
+    if (ivars) {
+        ivars->stopping.store(false);
+        ivars->reconcileInFlight.store(false);
+        ivars->reconcileFailed.store(false);
+    }
     state->opened = true;
     // BAR MMIO is inaccessible until PCI memory decoding is enabled. Keep bus
     // mastering disabled until queue DMA has been allocated and IOC_INIT starts.
@@ -330,13 +362,21 @@ kern_return_t IMPL(H200Driver, UserInitializeController) {
         destroyState(state, this);
         return kIOReturnNotReady;
     }
-    IODispatchQueue *queue = nullptr;
-    kern_return_t ret = CopyDispatchQueue(kIOServiceDefaultQueueName, &queue);
+    // DriverKit's default queue owns all controller state and is the only
+    // reply-queue consumer. The separate interrupt queue only wakes its timer.
+    kern_return_t ret = IODispatchQueue::Create("H200Auxiliary", 0, 0, &state->auxiliary);
+    if (ret == kIOReturnSuccess) ret = SetDispatchQueue("AuxiliaryQueue", state->auxiliary);
+    if (ret == kIOReturnSuccess) ret = IODispatchQueue::Create("H200Interrupt", 0, 0, &state->interruptQueue);
+    if (ret == kIOReturnSuccess) ret = SetDispatchQueue("InterruptQueue", state->interruptQueue);
+    if (ret != kIOReturnSuccess) {
+        os_log(OS_LOG_DEFAULT, "H200: dispatch queue setup failed 0x%x", ret);
+        destroyState(state, this);
+        return ret;
+    }
     if (ret == kIOReturnSuccess)
         ret = pci->ConfigureInterrupts(kIOInterruptTypePCIMessaged, 1, 1);
     if (ret == kIOReturnSuccess)
-        ret = IOInterruptDispatchSource::Create(pci, 0, queue, &state->interrupt);
-    if (queue) queue->release();
+        ret = IOInterruptDispatchSource::Create(pci, 0, state->interruptQueue, &state->interrupt);
     if (ret == kIOReturnSuccess)
         ret = CreateActionInterruptOccurred(0, &state->interruptAction);
     if (ret == kIOReturnSuccess)
@@ -355,7 +395,12 @@ kern_return_t IMPL(H200Driver, UserInitializeController) {
     }
     pci->ConfigurationWrite16(4, command | 0x0006);
     state->registers.write(MPI2_HOST_INTERRUPT_MASK_OFFSET, UINT32_MAX);
-    const auto result = state->session.start();
+    os_log(OS_LOG_DEFAULT, "H200 phase=Controller bring-up start");
+    const uint64_t sessionStartedAt = H200Uptime();
+    const auto result = state->session.start(false, true);
+    os_log(OS_LOG_DEFAULT, "H200 phase=Controller bring-up done status=%u duration_ms=%llu",
+        static_cast<unsigned>(result),
+        static_cast<unsigned long long>((H200Uptime() - sessionStartedAt) / 1000000ULL));
     if (result != MPTSessionResult::success) {
         const uint32_t failedDoorbell = state->registers.read(MPI2_DOORBELL_OFFSET);
         const uint32_t interruptStatus = state->registers.read(MPI2_HOST_INTERRUPT_STATUS_OFFSET);
@@ -377,48 +422,59 @@ kern_return_t IMPL(H200Driver, UserInitializeController) {
         return kIOReturnError;
     }
     state->debug = enabledProperty(this, "H200Debug");
-    state->writableSASAddress = writableAddressProperty(this);
     state->session.config().setEventCallback([](const MPI2_EVENT_NOTIFICATION_REPLY *event, void *context) {
         auto *s = static_cast<H200DriverState *>(context);
         const uint16_t code = OSSwapLittleToHostInt16(event->Event);
-        os_log(OS_LOG_DEFAULT, "H200: SAS event=%04x", code);
-        if (code == MPI2_EVENT_SAS_DEVICE_STATUS_CHANGE || code == MPI2_EVENT_SAS_TOPOLOGY_CHANGE_LIST) {
+        if (code == MPI2_EVENT_SAS_DISCOVERY) {
+            const auto status = MPTGetSASDiscoveryStatus(
+                event, s->session.queues().replyFrameSizeBytes());
+            os_log(OS_LOG_DEFAULT, "H200: SAS discovery event status=%u", static_cast<unsigned>(status));
+            return;
+        }
+        bool topologyNeedsRefresh = code == MPI2_EVENT_SAS_DEVICE_STATUS_CHANGE;
+        if (code == MPI2_EVENT_SAS_TOPOLOGY_CHANGE_LIST) {
+            MPTSASTopologySummary summary{};
+            if (!MPTDecodeSASTopologyChange(event,
+                    s->session.queues().replyFrameSizeBytes(), summary)) {
+                os_log(OS_LOG_DEFAULT, "H200: malformed SAS topology event");
+                s->topologyChanged = true;
+                s->topologyChangeTime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                return;
+            }
+            topologyNeedsRefresh = MPTTopologySummaryRequiresRescan(summary);
+            os_log(OS_LOG_DEFAULT,
+                "H200: SAS topology phys=%u start=%u entries=%u changed=%u status=%u",
+                summary.numPhys,
+                summary.startPhy, summary.numEntries, summary.changedPhys,
+                summary.expanderStatus);
+        } else {
+            os_log(OS_LOG_DEFAULT, "H200: SAS event=%04x", code);
+        }
+        if (topologyNeedsRefresh) {
             if (!s->topologyChanged) s->topologyChangeTime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             s->topologyChanged = true;
         }
     }, state);
     ivars->state = state;
-    os_log(OS_LOG_DEFAULT, "H200: IOC initialized, credits=%u writeTargetConfigured=%u",
-           state->session.facts().RequestCredit, state->writableSASAddress != 0);
+    os_log(OS_LOG_DEFAULT, "H200: IOC initialized, credits=%u readOnly=1",
+           state->session.facts().RequestCredit);
     if (state->debug) {
         const auto &facts = state->session.facts();
         os_log(OS_LOG_DEFAULT, "H200: facts firmware=%08x requestWords=%u replyWords=%u highCredits=%u",
             facts.FWVersion.Word, facts.IOCRequestFrameSize, facts.ReplyFrameSize, facts.HighPriorityCredit);
-        for (unsigned targetID = 1; targetID < 128; ++targetID) {
-            const auto &target = state->session.targets()[targetID];
-            if (target.eligibleSCSITarget())
-                os_log(OS_LOG_DEFAULT, "H200: target=%u handle=%04x sas=%016llx sata=%u",
-                    targetID, target.handle, static_cast<unsigned long long>(target.sasAddress), target.sataDevice);
-        }
     }
     return kIOReturnSuccess;
 }
 
 kern_return_t IMPL(H200Driver, UserStartController) {
-    auto *state = ivars ? ivars->state : nullptr;
+    H200PhaseTimer phase("UserStartController");
+    auto *state = ivars ? ivars->state.load() : nullptr;
     os_log(OS_LOG_DEFAULT, "H200: UserStartController entered state=%{public}s running=%u",
         state ? "present" : "null", state && state->session.running());
     if (!state || !state->session.running()) return kIOReturnNotReady;
-    // The framework creates targets on AuxiliaryQueue. Install a dedicated queue
-    // before issuing synchronous target creation requests.
-    kern_return_t ret = IODispatchQueue::Create("H200Auxiliary", 0, 0, &state->auxiliary);
+    kern_return_t ret = CreateActionAsyncCreateTargetForID(sizeof(void *), &state->targetAction);
     if (ret != kIOReturnSuccess) {
-        os_log(OS_LOG_DEFAULT, "H200: auxiliary queue creation failed 0x%x", ret);
-        return ret;
-    }
-    ret = SetDispatchQueue("AuxiliaryQueue", state->auxiliary);
-    if (ret != kIOReturnSuccess) {
-        os_log(OS_LOG_DEFAULT, "H200: auxiliary queue binding failed 0x%x", ret);
+        os_log(OS_LOG_DEFAULT, "H200: target action creation failed 0x%x", ret);
         return ret;
     }
     IODispatchQueue *queue = nullptr;
@@ -441,21 +497,10 @@ kern_return_t IMPL(H200Driver, UserStartController) {
     }
     state->registers.write(MPI2_HOST_INTERRUPT_MASK_OFFSET,
         UINT32_MAX & ~static_cast<uint32_t>(MPI2_HIM_REPLY_INT_MASK));
+    state->discoveryStartTime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     state->started = true;
-    OSDictionary *properties = OSDictionary::withCapacity(1);
-    if (!properties) {
-        os_log(OS_LOG_DEFAULT, "H200: target property allocation failed");
-        return kIOReturnNoMemory;
-    }
-    for (unsigned id = 1; id < 128; ++id) {
-        if (!state->session.targets()[id].eligibleSCSITarget()) continue;
-        ret = UserCreateTargetForID(id, properties);
-        if (ret != kIOReturnSuccess) {
-            os_log(OS_LOG_DEFAULT, "H200: target %u creation failed %x", id, ret);
-            break;
-        }
-    }
-    properties->release();
+    // SAS discovery and target publication are completed from TimerOccurred.
+    // StartController must not wait for firmware discovery to signal completion.
     os_log(OS_LOG_DEFAULT, "H200: UserStartController returned 0x%x", ret);
     return ret;
 }
@@ -478,7 +523,56 @@ static void stopOnFault(H200DriverState *state, H200Driver *owner, const char *r
 }
 
 void IMPL(H200Driver, InterruptOccurred) {
-    auto *state = ivars ? ivars->state : nullptr;
+    IODispatchQueue *defaultQueue = nullptr;
+    if (CopyDispatchQueue(kIOServiceDefaultQueueName, &defaultQueue) != kIOReturnSuccess ||
+        !defaultQueue) return;
+    // The event source runs on InterruptQueue. Hop to the default queue before
+    // touching controller state; only TimerOccurred consumes reply descriptors.
+    retain();
+    defaultQueue->DispatchAsync(^{
+        auto *state = ivars ? ivars->state.load() : nullptr;
+        if (state && state->started && state->timer)
+            state->timer->WakeAtTime(kIOTimerClockUptimeRaw,
+                clock_gettime_nsec_np(CLOCK_UPTIME_RAW), 0);
+        release();
+    });
+    defaultQueue->release();
+}
+
+void IMPL(H200Driver, AsyncCreateTargetForID) {
+    const bool destroy = (targetID & 0x80000000U) != 0;
+    const bool finalOperation = (targetID & 0x40000000U) != 0;
+    const uint32_t id = targetID & 0xFFU;
+    const uint64_t targetStartedAt = H200Uptime();
+    os_log(OS_LOG_DEFAULT, "H200 phase=Target %s start", destroy ? "destroy" : "publish");
+    kern_return_t result = kIOReturnNotReady;
+    if (ivars && !ivars->stopping.load() && id > 0 && id < 128) {
+        if (destroy) {
+            result = UserDestroyTargetForID(id);
+        } else {
+            OSDictionary *properties = OSDictionary::withCapacity(1);
+            result = properties ? UserCreateTargetForID(id, properties) : kIOReturnNoMemory;
+            if (properties) properties->release();
+        }
+    }
+    if (result != kIOReturnSuccess) {
+        os_log(OS_LOG_DEFAULT, "H200 phase=Target %s failed status=0x%x duration_ms=%llu",
+            destroy ? "destroy" : "publish", result,
+            static_cast<unsigned long long>((H200Uptime() - targetStartedAt) / 1000000ULL));
+        if (ivars) ivars->reconcileFailed.store(true);
+    } else {
+        os_log(OS_LOG_DEFAULT, "H200 phase=Target %s done duration_ms=%llu",
+            destroy ? "destroy" : "publish",
+            static_cast<unsigned long long>((H200Uptime() - targetStartedAt) / 1000000ULL));
+    }
+    if (finalOperation && ivars) {
+        ivars->reconcileInFlight.store(false);
+        release(); // matching retain in reconcileTargets()
+    }
+}
+
+void IMPL(H200Driver, TimerOccurred) {
+    auto *state = ivars ? ivars->state.load() : nullptr;
     if (!state || !state->started) return;
     auto &session = state->session;
     for (unsigned budget = 0; budget < session.queues().postQueueDepth(); ++budget) {
@@ -498,14 +592,22 @@ void IMPL(H200Driver, InterruptOccurred) {
             break;
         }
     }
-}
-
-void IMPL(H200Driver, TimerOccurred) {
-    auto *state = ivars ? ivars->state : nullptr;
-    if (!state || !state->started) return;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (state->topologyChanged) {
-        if (now - state->topologyChangeTime > 10000000000ULL) {
+    if (ivars && !ivars->reconcileInFlight.load() &&
+        ivars->reconcileFailed.exchange(false)) {
+        stopOnFault(state, this, "target publish/destroy failed");
+        return;
+    }
+    const bool discoveryReady = state->session.discoveryCompleteAndAcksDrained();
+    if (!state->topologyEnumerated && !discoveryReady &&
+        now - state->discoveryStartTime > 60000000000ULL) {
+        stopOnFault(state, this, "initial SAS discovery timeout");
+        return;
+    }
+    if (!ivars->reconcileInFlight.load() && discoveryReady &&
+        (!state->topologyEnumerated || state->topologyChanged)) {
+        if (state->topologyEnumerated && state->topologyChanged &&
+            now - state->topologyChangeTime > 10000000000ULL) {
             stopOnFault(state, this, "topology drain timeout");
             return;
         }
@@ -521,6 +623,7 @@ void IMPL(H200Driver, TimerOccurred) {
                 stopOnFault(state, this, "target reconciliation failed");
                 return;
             }
+            state->topologyEnumerated = true;
             os_log(OS_LOG_DEFAULT, "H200: SAS topology refreshed");
         }
     }
@@ -535,7 +638,7 @@ void IMPL(H200Driver, TimerOccurred) {
 kern_return_t IMPL(H200Driver, UserReportHBAHighestLogicalUnitNumber) { *value = 0x3fff; return kIOReturnSuccess; }
 kern_return_t IMPL(H200Driver, UserDoesHBASupportSCSIParallelFeature) { *result = false; return kIOReturnSuccess; }
 kern_return_t IMPL(H200Driver, UserInitializeTargetForID) {
-    auto *state = ivars ? ivars->state : nullptr;
+    auto *state = ivars ? ivars->state.load() : nullptr;
     return state && targetID > 0 && targetID < 128 &&
         state->session.targets()[targetID].eligibleSCSITarget() ? kIOReturnSuccess : kIOReturnNoDevice;
 }
@@ -610,42 +713,40 @@ static kern_return_t manageTask(H200Driver *owner, H200DriverState *state,
 }
 
 kern_return_t IMPL(H200Driver, UserAbortTaskRequest) {
-    return manageTask(this, ivars->state, MPI2_SCSITASKMGMT_TASKTYPE_ABORT_TASK, t, l, q, response);
+    return manageTask(this, ivars->state.load(), MPI2_SCSITASKMGMT_TASKTYPE_ABORT_TASK, t, l, q, response);
 }
 kern_return_t IMPL(H200Driver, UserAbortTaskSetRequest) {
-    return manageTask(this, ivars->state, MPI2_SCSITASKMGMT_TASKTYPE_ABRT_TASK_SET, t, l, 0, response);
+    return manageTask(this, ivars->state.load(), MPI2_SCSITASKMGMT_TASKTYPE_ABRT_TASK_SET, t, l, 0, response);
 }
 kern_return_t IMPL(H200Driver, UserClearACARequest) {
-    return manageTask(this, ivars->state, MPI2_SCSITASKMGMT_TASKTYPE_CLR_ACA, t, l, 0, response);
+    return manageTask(this, ivars->state.load(), MPI2_SCSITASKMGMT_TASKTYPE_CLR_ACA, t, l, 0, response);
 }
 kern_return_t IMPL(H200Driver, UserClearTaskSetRequest) {
-    return manageTask(this, ivars->state, MPI2_SCSITASKMGMT_TASKTYPE_CLEAR_TASK_SET, t, l, 0, response);
+    return manageTask(this, ivars->state.load(), MPI2_SCSITASKMGMT_TASKTYPE_CLEAR_TASK_SET, t, l, 0, response);
 }
 kern_return_t IMPL(H200Driver, UserLogicalUnitResetRequest) {
-    return manageTask(this, ivars->state, MPI2_SCSITASKMGMT_TASKTYPE_LOGICAL_UNIT_RESET, t, l, 0, response);
+    return manageTask(this, ivars->state.load(), MPI2_SCSITASKMGMT_TASKTYPE_LOGICAL_UNIT_RESET, t, l, 0, response);
 }
 kern_return_t IMPL(H200Driver, UserTargetResetRequest) {
-    return manageTask(this, ivars->state, MPI2_SCSITASKMGMT_TASKTYPE_TARGET_RESET, t, 0, 0, response);
+    return manageTask(this, ivars->state.load(), MPI2_SCSITASKMGMT_TASKTYPE_TARGET_RESET, t, 0, 0, response);
 }
 kern_return_t IMPL(H200Driver, UserReportInitiatorIdentifier) { *id = 0; return kIOReturnSuccess; }
 kern_return_t IMPL(H200Driver, UserReportHighestSupportedDeviceID) { *id = 127; return kIOReturnSuccess; }
 kern_return_t IMPL(H200Driver, UserReportMaximumTaskCount) {
-    auto *state = ivars ? ivars->state : nullptr;
+    auto *state = ivars ? ivars->state.load() : nullptr;
     *count = state && state->session.slots().capacity() ? state->session.slots().capacity() : 1;
     return kIOReturnSuccess;
 }
 kern_return_t IMPL(H200Driver, UserDoesHBAPerformDeviceManagement) { *result = true; return kIOReturnSuccess; }
 kern_return_t IMPL(H200Driver, UserProcessParallelTask) {
-    auto *state = ivars ? ivars->state : nullptr;
-    const bool allowWrites = state && state->writableSASAddress &&
-        request.fTargetID > 0 && request.fTargetID < 128 &&
-        state->session.targets()[request.fTargetID].sasAddress == state->writableSASAddress;
+    auto *state = ivars ? ivars->state.load() : nullptr;
     if (state && state->debug && request.fCommandSize)
         os_log(OS_LOG_DEFAULT, "H200: submit target=%llu opcode=%02x bytes=%llu",
             static_cast<unsigned long long>(request.fTargetID), request.fCommandDescriptorBlock[0],
             static_cast<unsigned long long>(request.fRequestedTransferCount));
     if (!state || !state->started || state->topologyChanged ||
-        !state->tasks.submit(request, completion, allowWrites)) {
+        (ivars && ivars->reconcileInFlight.load()) ||
+        !state->tasks.submit(request, completion)) {
         *response = kSCSIServiceResponse_SERVICE_DELIVERY_OR_TARGET_FAILURE;
         return kIOReturnSuccess;
     }
@@ -660,7 +761,7 @@ kern_return_t IMPL(H200Driver, UserGetDMASpecification) {
     return kIOReturnSuccess;
 }
 kern_return_t IMPL(H200Driver, UserMapHBAData) {
-    auto *state = ivars ? ivars->state : nullptr;
+    auto *state = ivars ? ivars->state.load() : nullptr;
     if (!state || state->nextTaskID == UINT32_MAX) return kIOReturnNotReady;
     *uniqueTaskID = ++state->nextTaskID;
     return kIOReturnSuccess;

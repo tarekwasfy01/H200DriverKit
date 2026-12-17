@@ -30,15 +30,16 @@ public:
     DriverKitScsiTasks(const DriverKitScsiTasks &) = delete;
     DriverKitScsiTasks &operator=(const DriverKitScsiTasks &) = delete;
 
-    bool submit(const SCSIUserParallelTask &request, OSAction *action, bool allowWrites = false) {
+    bool submit(const SCSIUserParallelTask &request, OSAction *action) {
         if (!session_.running() || !action || request.version != kScsiUserParallelTaskCurrentVersion1 ||
             request.fTargetID == 0 || request.fTargetID >= 128 ||
             request.fRequestedTransferCount > MPI2_SGE_LENGTH_MASK ||
             (request.fRequestedTransferCount && !request.fBufferIOVMAddr)) return false;
         const auto &target = session_.targets()[request.fTargetID];
-        if (!target.eligibleSCSITarget() ||
-            (!allowWrites && (request.fTransferDirection == 1 ||
-             !MPTReadOnlyCDBAllowed(request.fCommandDescriptorBlock, request.fCommandSize))))
+        // Initial hardware builds are strictly read-only. The target property
+        // never widens the CDB policy; unknown/vendor commands fail closed.
+        if (!target.eligibleSCSITarget() || request.fTransferDirection == 1 ||
+            !MPTReadOnlyCDBAllowed(request.fCommandDescriptorBlock, request.fCommandSize))
             return false;
         uint16_t smid = 0;
         // Reserve a stable table entry before acquiring the SMID.

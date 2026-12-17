@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <time.h>
 #include <os/log.h>
 
 #include "MPTCommandSlots.hpp"
@@ -48,6 +49,7 @@ public:
     }
 
     bool enableSASDiscovery() {
+        const uint64_t eventStartedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         MPI2_EVENT_NOTIFICATION_REQUEST events{};
         events.Function = MPI2_FUNCTION_EVENT_NOTIFICATION;
         uint32_t mask[MPI2_EVENT_NOTIFY_EVENTMASK_WORDS]{};
@@ -56,10 +58,13 @@ public:
             events.EventMasks[i] = OSSwapHostToLittleInt32(mask[i]);
         MPI2_EVENT_NOTIFICATION_REPLY eventReply{};
         if (!executeBytes(&events, sizeof(events), &eventReply, sizeof(eventReply),
-                          MPI2_FUNCTION_EVENT_NOTIFICATION)) {
-            os_log(OS_LOG_DEFAULT, "H200 discovery: EVENT_NOTIFICATION transport failed");
+                          MPI2_FUNCTION_EVENT_NOTIFICATION, 5000)) {
+            os_log(OS_LOG_DEFAULT, "H200 phase=EVENT_NOTIFICATION failed duration_ms=%llu",
+                static_cast<unsigned long long>((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - eventStartedAt) / 1000000ULL));
             return false;
         }
+        os_log(OS_LOG_DEFAULT, "H200 phase=EVENT_NOTIFICATION done duration_ms=%llu",
+            static_cast<unsigned long long>((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - eventStartedAt) / 1000000ULL));
         const uint16_t eventStatus = OSSwapLittleToHostInt16(eventReply.IOCStatus) &
                                      MPI2_IOCSTATUS_MASK;
         if (eventStatus != MPI2_IOCSTATUS_SUCCESS) {
@@ -68,14 +73,18 @@ public:
             return false;
         }
 
+        const uint64_t portStartedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         MPI2_PORT_ENABLE_REQUEST port{};
         port.Function = MPI2_FUNCTION_PORT_ENABLE;
         MPI2_PORT_ENABLE_REPLY portReply{};
         if (!executeBytes(&port, sizeof(port), &portReply, sizeof(portReply),
-                          MPI2_FUNCTION_PORT_ENABLE)) {
-            os_log(OS_LOG_DEFAULT, "H200 discovery: PORT_ENABLE transport failed");
+                          MPI2_FUNCTION_PORT_ENABLE, 5000)) {
+            os_log(OS_LOG_DEFAULT, "H200 phase=PORT_ENABLE failed duration_ms=%llu",
+                static_cast<unsigned long long>((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - portStartedAt) / 1000000ULL));
             return false;
         }
+        os_log(OS_LOG_DEFAULT, "H200 phase=PORT_ENABLE done duration_ms=%llu",
+            static_cast<unsigned long long>((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - portStartedAt) / 1000000ULL));
         const uint16_t portStatus = OSSwapLittleToHostInt16(portReply.IOCStatus) &
                                     MPI2_IOCSTATUS_MASK;
         if (portStatus != MPI2_IOCSTATUS_SUCCESS || poisoned_) {
@@ -121,6 +130,9 @@ public:
                 registers_.write(MPI2_REPLY_FREE_HOST_INDEX_OFFSET,
                                  queues_.freeQueueIndex());
                 eventAckInFlight_ = false;
+                os_log(OS_LOG_DEFAULT, "H200 phase=Event ACK reply valid=%u duration_ms=%llu",
+                    static_cast<unsigned>(ackValid),
+                    static_cast<unsigned long long>((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - eventAckStartedAt_) / 1000000ULL));
                 if (!ackValid) poisoned_ = true;
                 if (poisoned_) return false;
                 postPendingEventAck();
@@ -146,6 +158,11 @@ public:
         return !poisoned_ && !eventAckInFlight_ && pendingAcks_.empty();
     }
 
+    bool discoveryCompleteAndAcksDrained() const {
+        return MPTDiscoveryAndAcksDrained(discoveryComplete_, eventAckInFlight_,
+                                           pendingAcks_.count());
+    }
+
     bool isAsyncReply(const MPTReply &reply) const {
         return reply.kind == MPTReplyKind::addressReply && reply.frame &&
             (reply.smid == 0 || (reply.smid == reservedSMID_ && eventAckInFlight_));
@@ -162,9 +179,13 @@ public:
             }
             MPI2_EVENT_ACK_REPLY ack{};
             memcpy(&ack, reply.frame, sizeof(ack));
-            if (!MPTEventAckReplyIsSuccess(&ack, queues_.replyFrameSizeBytes()))
+            const bool ackValid = MPTEventAckReplyIsSuccess(&ack, queues_.replyFrameSizeBytes());
+            if (!ackValid)
                 poisoned_ = true;
             eventAckInFlight_ = false;
+            os_log(OS_LOG_DEFAULT, "H200 phase=Event ACK reply valid=%u duration_ms=%llu",
+                static_cast<unsigned>(ackValid),
+                static_cast<unsigned long long>((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - eventAckStartedAt_) / 1000000ULL));
         }
         if (!replies_.recycle(reply)) poisoned_ = true;
         else registers_.write(MPI2_REPLY_FREE_HOST_INDEX_OFFSET, queues_.freeQueueIndex());
@@ -270,7 +291,8 @@ private:
     }
 
     bool executeBytes(const void *request, size_t requestBytes, void *reply,
-                      size_t replyCapacity, uint8_t expectedFunction) {
+                      size_t replyCapacity, uint8_t expectedFunction,
+                      unsigned timeoutMs = 5000) {
         if (requestBytes > queues_.requestFrameSizeBytes() || !request || !reply ||
             replyCapacity < 4 || poisoned_) return false;
         uint16_t smid = 0;
@@ -288,8 +310,13 @@ private:
         const auto *requestWords = reinterpret_cast<const uint32_t *>(frame);
         const auto *descriptorWords = reinterpret_cast<const uint32_t *>(&descriptor);
         poster_.post(descriptor);
+        const uint64_t startedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (expectedFunction == MPI2_FUNCTION_EVENT_NOTIFICATION ||
+            expectedFunction == MPI2_FUNCTION_PORT_ENABLE)
+            os_log(OS_LOG_DEFAULT, "H200 phase=%s post",
+                expectedFunction == MPI2_FUNCTION_EVENT_NOTIFICATION ? "EVENT_NOTIFICATION" : "PORT_ENABLE");
 
-        for (unsigned elapsed = 0; elapsed < 60000; ++elapsed) {
+        for (unsigned elapsed = 0; elapsed < timeoutMs; ++elapsed) {
             MPTReply completion = replies_.pop();
             if (completion.kind == MPTReplyKind::empty) {
                 IOSleep(1);
@@ -330,6 +357,9 @@ private:
                     }
                     registers_.write(MPI2_REPLY_FREE_HOST_INDEX_OFFSET,
                                      queues_.freeQueueIndex());
+                    os_log(OS_LOG_DEFAULT, "H200 phase=Event ACK reply valid=%u duration_ms=%llu",
+                        static_cast<unsigned>(ackValid),
+                        static_cast<unsigned long long>((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - eventAckStartedAt_) / 1000000ULL));
                     if (!ackValid) {
                         poisoned_ = true;
                         return false;
@@ -372,6 +402,11 @@ private:
                     poisoned_ = true;
                     return false;
                 }
+                if (expectedFunction == MPI2_FUNCTION_EVENT_NOTIFICATION ||
+                    expectedFunction == MPI2_FUNCTION_PORT_ENABLE)
+                    os_log(OS_LOG_DEFAULT, "H200 phase=%s reply duration_ms=%llu",
+                        expectedFunction == MPI2_FUNCTION_EVENT_NOTIFICATION ? "EVENT_NOTIFICATION" : "PORT_ENABLE",
+                        static_cast<unsigned long long>((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - startedAt) / 1000000ULL));
                 return true;
             }
 
@@ -382,6 +417,11 @@ private:
 
         // The IOC may still DMA into the request or page buffer. Do not free
         // the SMID or its backing memory; require controller reset recovery.
+        if (expectedFunction == MPI2_FUNCTION_EVENT_NOTIFICATION ||
+            expectedFunction == MPI2_FUNCTION_PORT_ENABLE)
+            os_log(OS_LOG_DEFAULT, "H200 phase=%s timeout duration_ms=%llu",
+                expectedFunction == MPI2_FUNCTION_EVENT_NOTIFICATION ? "EVENT_NOTIFICATION" : "PORT_ENABLE",
+                static_cast<unsigned long long>((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - startedAt) / 1000000ULL));
         const uint64_t pending = replies_.pendingDescriptor();
         os_log(OS_LOG_DEFAULT, "H200 CONFIG: timeout fn=%u smid=%u pending=%016llx post=%u free=%u",
             expectedFunction, smid, static_cast<unsigned long long>(pending),
@@ -399,11 +439,26 @@ private:
             poisoned_ = true;
             return;
         }
+        const uint16_t eventCode = OSSwapLittleToHostInt16(event->Event);
+        if (eventCode == MPI2_EVENT_SAS_DISCOVERY &&
+            MPTGetSASDiscoveryStatus(event, queues_.replyFrameSizeBytes()) ==
+                MPTSASDiscoveryStatus::invalid) {
+            poisoned_ = true;
+            return;
+        }
+        if (eventCode == MPI2_EVENT_SAS_TOPOLOGY_CHANGE_LIST) {
+            MPTSASTopologySummary summary{};
+            if (!MPTDecodeSASTopologyChange(event, queues_.replyFrameSizeBytes(), summary)) {
+                poisoned_ = true;
+                return;
+            }
+        }
         if (MPTIsSASDiscoveryComplete(event, queues_.replyFrameSizeBytes()))
             discoveryComplete_ = true;
         if (eventCallback_) eventCallback_(event, eventContext_);
         if (event->AckRequired == MPI2_EVENT_NOTIFICATION_ACK_REQUIRED) {
-            if (!pendingAcks_.push(event->Event, event->EventContext)) {
+            if (!pendingAcks_.push(OSSwapLittleToHostInt16(event->Event),
+                                   OSSwapLittleToHostInt32(event->EventContext))) {
                 poisoned_ = true;
                 return;
             }
@@ -419,8 +474,8 @@ private:
         request.Function = MPI2_FUNCTION_EVENT_ACK;
         MPTEventAck pending{};
         if (!pendingAcks_.pop(pending)) { poisoned_ = true; return; }
-        request.Event = pending.event;
-        request.EventContext = pending.context;
+        request.Event = OSSwapHostToLittleInt16(pending.event);
+        request.EventContext = OSSwapHostToLittleInt32(pending.context);
         memset(frame, 0, queues_.requestFrameSizeBytes());
         memcpy(frame, &request, sizeof(request));
         MPI2_REQUEST_DESCRIPTOR_UNION descriptor{};
@@ -430,6 +485,8 @@ private:
         __sync_synchronize();
         poster_.post(descriptor);
         eventAckInFlight_ = true;
+        eventAckStartedAt_ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        os_log(OS_LOG_DEFAULT, "H200 phase=Event ACK post pending=%u", pendingAcks_.count());
     }
 
     Registers &registers_;
@@ -447,4 +504,5 @@ private:
     MPTEventAckQueue<1024> pendingAcks_{};
     bool eventAckInFlight_ = false;
     bool discoveryComplete_ = false;
+    uint64_t eventAckStartedAt_ = 0;
 };

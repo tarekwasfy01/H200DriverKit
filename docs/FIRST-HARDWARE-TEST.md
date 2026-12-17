@@ -1,51 +1,127 @@
-# Ersttest H200: Gerätezuordnung, Read-only und gezielte Datei-I/O
+# Legacy KEXT test notes (archived; do not use for the current DEXT)
 
-## Aktueller Stand
+## Historical status
 
-- Dell H200/SAS2008 `1000:0072`, Subsystem `1028:1f1c` ist in der PCI-IORegistry sichtbar.
-- Das normale Projektbundle lässt den SAS-Treiber gesperrt.
-- `tests/prepare-first-test.command 0 on` erstellt ein getrenntes Testbundle: SAS aktiv, Debug an, alle Targets strikt read-only. Der zweite Parameter `off` schaltet Detail-Logs ab.
-- `tests/prepare-first-test.command N on` mit `N` von 1 bis 127 erstellt eine Variante, die schreibende oder unbekannte CDBs nur an diesem einen SAS-Target zulässt. Andere Targets bleiben gefiltert.
-- Kein Bundle wurde in eine EFI kopiert oder geladen.
-- `./tests/verify-offline.command` prüft beide Simulatoren, baut das Debug-on-Bundle und prüft dessen Kernel-Symbole. Der aktuelle Ersttest liegt in `work/first-test/target-0-debug-on/build/H200Probe.kext`.
-- Aktuelle Bestandsaufnahme: `disk2s3` ist `OC_EFI`, aber nicht mountbar; `diskutil info` meldet 0 B Dateisystemgröße. Bis das lesend diagnostiziert und wieder mountbar ist, keine EFI-Änderung ausführen.
-- Read-only-Prüfung mit `sudo ./tests/diagnose-oc-efi-readonly.command` starten. Das Skript findet `OC_EFI` anhand des Volume-Namens und führt `fsck_msdos -n` aus; es mountet und repariert nichts.
+This document records an earlier KEXT test workflow. Its bundle-building,
+OpenCore, and write-test procedures do not apply to the current DriverKit
+extension. The current DEXT has a strict read-only CDB allowlist and ignores
+`H200WritableSASAddress`; it has not yet been verified against physical H200
+targets. Do not follow the historical write-test procedure below for the DEXT.
 
-## Automatische Logs pro Start
+- Dell H200/SAS2008 `1000:0072`, subsystem `1028:1f1c`, is visible in the PCI
+  IORegistry.
+- The normal project bundle leaves the SAS driver disabled.
+- `tests/prepare-first-test.command 0 on` creates a separate test bundle with
+  SAS enabled, debug logging on, and all targets strictly read-only. The
+  second argument `off` disables detailed logging.
+- `tests/prepare-first-test.command N on`, for `N` from 1 through 127, creates
+  a variant that permits write or unknown CDBs only for that SAS target. Other
+  targets remain filtered.
+- No bundle has been copied to an EFI or loaded.
+- `./tests/verify-offline.command` checks both simulators, builds the debug
+  bundle, and checks its kernel symbols. The current first-test artifact is
+  `work/first-test/target-0-debug-on/build/H200Probe.kext`.
+- Current inventory: `disk2s3` is `OC_EFI`, but it cannot be mounted;
+  `diskutil info` reports a 0-byte filesystem size. Do not change the EFI
+  until it has been diagnosed read-only and can be mounted again.
+- Run the read-only check with `sudo ./tests/diagnose-oc-efi-readonly.command`.
+  It finds `OC_EFI` by volume name and runs `fsck_msdos -n`; it does not mount
+  or repair the volume.
 
-`H200Debug` ist in den normalen Personality-Einträgen standardmäßig `false`. Im Testbundle ist der Schalter standardmäßig an. Der Kext protokolliert damit Startphasen, PCI-/IOC-Werte, Queue-Layout, CONFIG-/Discovery-Ergebnis, Target-ID/SAS-Adresse, SCSI-Opcode/Größe/Richtung, Completions, Interrupts, Task-Management und Recovery. Datenpuffer und vollständige CDBs werden nicht ausgegeben.
+## Automatic logs on each boot
 
-Der LaunchAgent ist im Benutzerkonto eingerichtet und wurde bereits ausgeführt. Beim Benutzer-Login nach jedem Boot werden `log show`, der H200 Kernel-Log, vollständige IORegistry, PCI-Übersicht, geladene Kexts und Disk-Liste als lokales Archiv unter `~/Library/Logs/H200Probe/` gesichert. Der erste Lauf ist bestätigt: `boot-365005.tar.gz`. `system_profiler` und `log show` haben jeweils ein Zeitlimit von 45 Sekunden, damit ein langsamer Systemdienst den Sammler nicht blockiert; trotzdem wird ein Teillog archiviert. Der Sammler ist pro Boot idempotent und behält die letzten zehn Archive, höchstens 30 Tage. Die IORegistry kann Seriennummern und SAS-Adressen enthalten; Verzeichnis und Archive sind privat (`700`/`600`). Vor dem Teilen redigieren. `./tests/uninstall-boot-log-agent.command` entfernt den Agent, lässt bestehende Archive liegen.
+`H200Debug` is `false` by default in the normal personality. It is enabled in
+the test bundle. The KEXT then logs startup stages, PCI/IOC values, queue
+layout, CONFIG/discovery results, target ID/SAS address, SCSI opcode/size/
+direction, completions, interrupts, task management, and recovery. Data
+buffers and full CDBs are not logged.
 
-## Vor dem ersten Boot
+The LaunchAgent is installed in the user account and has already run. At each
+user login after boot, it saves `log show`, the H200 kernel log, full IORegistry,
+PCI inventory, loaded KEXTs, and disk inventory into a local archive under
+`~/Library/Logs/H200Probe/`. The first run is confirmed as
+`boot-365005.tar.gz`. `system_profiler` and `log show` each have a 45-second
+timeout so a slow system service cannot block the collector indefinitely; a
+partial log is still archived. The collector is idempotent per boot and keeps
+the ten most recent archives, up to 30 days. IORegistry data may contain
+serial numbers and SAS addresses; the directory and archives are private
+(`700`/`600`). Redact before sharing. `./tests/uninstall-boot-log-agent.command`
+removes the agent but leaves existing archives in place.
 
-1. Im normalen Terminal `./tests/inventory-disks-readonly.command` ausführen. Der Bericht enthält zur Zuordnung lokale Laufwerksdetails einschließlich Seriennummern; vor dem Teilen Seriennummern redigieren.
-2. H200-Laufwerke anhand Verkabelung, Modell/Seriennummer und nach dem Test anhand der IORegistry-Zuordnung eindeutig zuordnen. Das lokale Agent-Ausführungsfenster kann DiskManagement nicht verwenden; `diskutil` muss im normalen Terminal funktionieren.
-3. Prüfen, ob ein H200-Gerät/macOS-Volume derzeit gemountet oder als Startvolume verwendet wird. Der Treiber übernimmt und initialisiert den H200 beim Start neu. Das kann alle Geräte an diesem Controller vorübergehend offline nehmen.
-4. `tests/prepare-first-test.command 0 on` bauen lassen. Danach `sudo ./tests/install-readonly-to-oc-efi.command` ausführen, wenn die getrennte `OC_EFI` unter `/Volumes/OC_EFI` gemountet ist. Das Skript sichert `config.plist`, kopiert nur das read-only Bundle, fügt eine `Kernel -> Add`-Zeile an und lässt `OC_RTX_TEST`/NVRAM unangetastet. Rückweg: `sudo ./tests/rollback-oc-efi-test.command <Backup-Verzeichnis>`.
-5. Beim Neustart explizit `OC_EFI` auswählen. Die laufende EFI bleibt die bekannte Rückfallebene.
+## Before the first boot
 
-Zum Abschalten der Debug-Spuren ein read-only Bundle mit `./tests/prepare-first-test.command 0 off` erstellen und mit `sudo ./tests/replace-write-target-on-oc-efi.command 0 off` austauschen. Target 0 behält die Schreibsperre auf allen Geräten.
+1. In a regular Terminal, run `./tests/inventory-disks-readonly.command`. The
+   report includes local drive details, including serial numbers, for
+   identification. Redact serial numbers before sharing.
+2. Identify H200 drives by cabling, model/serial number, and later by their
+   IORegistry mapping. The agent execution environment cannot use DiskManagement;
+   `diskutil` must work in a regular Terminal.
+3. Check whether any H200 device or macOS volume is mounted or used as a startup
+   volume. The driver takes over and reinitializes the H200 during startup,
+   which can temporarily take every device on that controller offline.
+4. Build the test bundle with `tests/prepare-first-test.command 0 on`. Then run
+   `sudo ./tests/install-readonly-to-oc-efi.command` if the separate `OC_EFI`
+   is mounted at `/Volumes/OC_EFI`. The script backs up `config.plist`, copies
+   only the read-only bundle, adds one `Kernel -> Add` entry, and leaves
+   `OC_RTX_TEST` and NVRAM untouched. Roll back with
+   `sudo ./tests/rollback-oc-efi-test.command <Backup-Directory>`.
+5. At reboot, explicitly select `OC_EFI`. Keep the currently running EFI as
+   the known recovery option.
 
-## Read-only-Erstlauf
+To turn off detailed debug logs, build a read-only bundle with
+`./tests/prepare-first-test.command 0 off` and replace it with
+`sudo ./tests/replace-write-target-on-oc-efi.command 0 off`. Target 0 keeps all
+devices write-protected.
 
-Nach Boot `./tests/collect-first-test.command` ausführen. Die Logs enthalten die H200-PCI-Instanz, den aktiven Kext, SAS-Ziel-IDs/SAS-Adressen und Blockgeräte. Der Treiber veröffentlicht `H200ReadOnlyEnforced=true` und `H200WritableTestTarget=0`. Nur Inquiry-, Capacity- und Read-CDBs werden gesendet; alle anderen Kommandos werden vor DMA-Setup und Submission verworfen.
+## Read-only first run
 
-Der Read-only-Lauf prüft Initialisierung, Discovery, Target-Publikation, lesende SCSI-Kommandos und Interrupt-Completions, die macOS tatsächlich auslöst. Er führt keine schreibenden SCSI-Kommandos aus. Der Kernel-Log muss `SAS2008 IOC initialized` und die erwartete Endgerätezahl zeigen. Die SAS-Target-ID muss sich in `SCSI-targets.ioreg.txt` dem SAS-Adresseintrag und in `block-storage.ioreg.txt` dem Disk/Volume zuordnen lassen.
+After boot, run `./tests/collect-first-test.command`. Logs include the H200 PCI
+instance, active KEXT, SAS target IDs/SAS addresses, and block devices. The
+driver publishes `H200ReadOnlyEnforced=true` and
+`H200WritableTestTarget=0`. Only Inquiry, Capacity, and Read CDBs are sent; all
+other commands are rejected before DMA setup and submission.
 
-## Temporärer Datei-Schreibtest je H200-Volume
+The read-only run checks initialization, discovery, target publication,
+read-only SCSI commands, and interrupt completions that macOS actually
+triggers. It sends no write SCSI commands. The kernel log should show
+`SAS2008 IOC initialized` and the expected number of end devices. Map each SAS
+target ID to its SAS address in `SCSI-targets.ioreg.txt` and to its disk/volume
+in `block-storage.ioreg.txt`.
 
-Für jedes H200-Volume einzeln:
+## Temporary file write test for each H200 volume
 
-1. Zuerst die Target-ID und den Mountpoint eindeutig zuordnen. Keine System-, Recovery-, Preboot-, EFI- oder OpenCore-Volumes verwenden.
-2. `./tests/prepare-first-test.command <target-id> on` ausführen, danach `sudo ./tests/replace-write-target-on-oc-efi.command <target-id> on` aufrufen und neu booten. Die InfoRegistry muss genau diese `H200WritableTestTarget`-ID zeigen. Das Replace-Skript sichert das vorherige Bundle und lässt die OpenCore-Konfiguration unangetastet.
-3. `./tests/test-volume-file-write.command <target-id> /Volumes/<H200-Volume> [MiB]` ausführen. Standard sind 16 MiB, maximal 256 MiB. Das Skript prüft H200-Controller und Target-ID, zeigt Volumeinformationen, verlangt eine exakte interaktive Bestätigung, schreibt eine temporäre Datei, synchronisiert, vergleicht sie bytegenau und entfernt die Testdatei.
-4. Für das nächste H200-Volume wiederholen und nur dessen Target-ID freischalten.
+For each H200 volume, test it separately:
 
-Die freigeschaltete Target-ID erlaubt alle SCSI-CDBs an genau diesem Ziel, damit normale Dateisystem-I/O funktioniert. macOS kann daher neben der Testdatei Dateisystemmetadaten ändern. Andere H200-Targets bleiben read-only gefiltert. Das Skript verweigert bekannte System-/EFI-Mountpoints und schreibt nie direkt auf `/dev/disk*`.
+1. Map the target ID and mount point unambiguously. Do not use system, Recovery,
+   Preboot, EFI, or OpenCore volumes.
+2. Run `./tests/prepare-first-test.command <target-id> on`, then
+   `sudo ./tests/replace-write-target-on-oc-efi.command <target-id> on`, and
+   reboot. IORegistry must show exactly this `H200WritableTestTarget` ID. The
+   replace script backs up the previous bundle and leaves the OpenCore
+   configuration untouched.
+3. Run
+   `./tests/test-volume-file-write.command <target-id> /Volumes/<H200-Volume> [MiB]`.
+   The default is 16 MiB and the maximum is 256 MiB. The script checks the
+   H200 controller and target ID, displays volume information, requires exact
+   interactive confirmation, writes a temporary file, syncs it, compares it
+   byte-for-byte, and removes it.
+4. Repeat for the next H200 volume, authorizing only that target ID.
 
-Vor und nach der Bestätigung prüft das Skript zusätzlich die physischen Datenträger des Volumes gegen die Target-Zuordnung in der IORegistry. Bei unklarer Zuordnung oder geschützten Volumes bricht es ab. Diese Zuordnung ist bisher nur mit simulierten Daten geprüft.
+The authorized target ID allows all SCSI CDBs for that one target so ordinary
+filesystem I/O can work. macOS may also modify filesystem metadata alongside
+the test file. Other H200 targets remain read-only filtered. The script rejects
+known system/EFI mount points and never writes directly to `/dev/disk*`.
 
-## Was damit noch nicht getestet ist
+Before and after confirmation, the script also checks the volume's physical
+disks against target mappings in IORegistry. It aborts if the mapping is
+ambiguous or the volume is protected. This mapping has only been checked with
+simulated data so far.
 
-Datei-I/O und ein erfolgreicher Readback testen keine gezielte Fehlerbehandlung. Task-Management/Abort, IOC-Reset-Recovery, Schlaf-/Aufwachzyklen, echte Hotplug-Rennen, volle Queue-Last und Schreib-/Flush-Verhalten nach Stromverlust brauchen separate kontrollierte Testfälle. Hotplug oder Reset können andere H200-Geräte unterbrechen. Einen absichtlichen Recovery-/Hotplug-Test daher erst nach einem erfolgreichen normalen Read- und Datei-I/O-Lauf planen.
+## Still untested
+
+File I/O and a successful readback do not test targeted failure handling.
+Task management/abort, IOC reset recovery, sleep/wake cycles, real hotplug
+races, full queue load, and write/flush behavior after power loss require
+separate controlled tests. Hotplug or reset can interrupt other H200 devices.
+Plan deliberate recovery or hotplug tests only after a normal read and file
+I/O run succeeds.

@@ -1,43 +1,93 @@
-# ACPI-Untersuchung des H200
+# H200 ACPI investigation
 
-## Datenbasis
+## Evidence
 
-Untersucht wurden DSDT und SSDT-1 bis SSDT-7 aus dem vorhandenen EFI-Backup mit SysReport. Der Dump ist historisch. Er belegt den damaligen Tabellenstand; die Übereinstimmung mit den aktuell geladenen Tabellen ist noch zu prüfen. Die AML-Dateien wurden mit lokal gebautem ACPICA iASL disassembliert. Die vollständigen Tabellen bleiben außerhalb des Repositories.
+The DSDT and SSDT-1 through SSDT-7 from the available EFI backup were examined
+with SysReport. The dump is historical: it records the tables at that time,
+and still needs comparison with the currently loaded tables. AML files were
+disassembled with a locally built ACPICA iASL. Full table dumps remain outside
+this repository.
 
-## Befunde
+## Findings
 
-- Der laufende H200 `1000:0072` liegt unter `\_SB.PCI0.PEG1.PEGP` (PCI 02:00.0). Bridge und Endpunkt haben im IORegistry jeweils `built-in = <00>`.
-- In der DSDT enthält `PEG1` eine `_PRT`-Methode und das Kind `PEGP` mit `_ADR = 0`. In diesem Bereich ist kein `_RMV` definiert.
-- SSDT-3 ergänzt `PEG1` unter anderem um `_DSM` für die Device Labeling Interface und `PEG1.PEGP` um PCI-Konfigurationsfelder und `_PRW`. Das untersuchte Endpunkt-Scope enthält keine `_DSM`- oder `_RMV`-Methode.
-- In den disassemblierten Tabellen wurde kein wörtlicher `built-in`-String gefunden. Das schließt dynamisch erzeugte Werte oder weitere Tabellen nicht aus.
-- In der aktiven EFI-Geräteeigenschaftsdatenbank wurde kein `built-in`-String gefunden.
-- Direkter Vergleich im laufenden IORegistry: NVIDIA-Funktion 0 (`10de:1e81`) hat ein ACPI-Objekt `PEG0.PEGP` und `built-in`. NVIDIA-Funktionen 1 bis 3 (`10de:10f8`, `10de:1ad8`, `10de:1ad9`) haben weder ein ACPI-Geräteobjekt noch `built-in`. Der H200 `1000:0072` hat wie die GPU-Funktion 0 beides. Das Muster stützt die Hypothese, dass die Zuordnung zwischen ACPI-Geräteknoten und PCI-Funktion relevant ist. Es beweist noch nicht, dass die ACPI-Knotenpräsenz allein die Eigenschaft verursacht.
+- The running H200 `1000:0072` is under `\_SB.PCI0.PEG1.PEGP` (PCI 02:00.0).
+  Both the bridge and endpoint have `built-in = <00>` in IORegistry.
+- In the DSDT, `PEG1` has a `_PRT` method and child `PEGP` with `_ADR = 0`. No
+  `_RMV` is defined in this scope.
+- SSDT-3 adds, among other items, a `_DSM` for the Device Labeling Interface
+  under `PEG1`, and PCI configuration fields and `_PRW` under `PEG1.PEGP`.
+  The examined endpoint scope has no `_DSM` or `_RMV` method.
+- No literal `built-in` string was found in the disassembled tables. This does
+  not rule out dynamically generated properties or additional tables.
+- No `built-in` string was found in the active EFI device-property database.
+- Direct comparison in the running IORegistry: NVIDIA function 0
+  (`10de:1e81`) has ACPI object `PEG0.PEGP` and `built-in`. NVIDIA functions
+  1–3 (`10de:10f8`, `10de:1ad8`, `10de:1ad9`) have neither an ACPI device
+  object nor `built-in`. Like NVIDIA function 0, the H200 `1000:0072` has
+  both. This pattern supports the hypothesis that mapping ACPI device nodes to
+  PCI functions matters. It does not prove that the ACPI node alone causes the
+  property.
 
-## Schlussfolgerung
+## Conclusion
 
-Die Herkunft des Keys ist weiterhin offen. Ein `_RMV`-SSDT hat anhand dieser Daten keine belegte Wirkung auf die DriverKit-Prüfung. Vor Änderungen sind die aktuellen ACPI-Tabellen mit dem historischen Dump zu vergleichen. Ein Kernel-Patch würde die Prüfung verändern und kann den Start beeinträchtigen.
+The origin of the property remains unknown. Based on this evidence, an `_RMV`
+SSDT has no demonstrated effect on the DriverKit check. Compare current ACPI
+tables with the historical dump before making changes. A kernel patch would
+change the check and could prevent startup.
 
-## Isolierter `_STA`-Versuch
+## Isolated `_STA` experiment
 
-`experiments/ACPI/SSDT-H200-Hide-ACPI-Node.dsl` ergänzt ausschließlich `\_SB.PCI0.PEG1.PEGP` um `_STA`, das `Zero` zurückgibt. Ziel ist zu prüfen, ob macOS dadurch den ACPI-Knoten auslässt, während `IOPCIFamily` den physischen H200 weiterhin per PCI-Bus-Scan findet und als generischen PCI-Eintrag ohne ACPI-Eigenschaften anlegt. Die Quelle enthält auch die kompilierte AML-Datei.
+`experiments/ACPI/SSDT-H200-Hide-ACPI-Node.dsl` adds only a `_STA` method that
+returns `Zero` to `\_SB.PCI0.PEG1.PEGP`. The goal was to check whether macOS
+would omit this ACPI node while `IOPCIFamily` continued to discover the
+physical H200 through PCI bus scanning and created it as a generic PCI entry
+without ACPI properties. The source and compiled AML are included.
 
-Der Versuch ist absichtlich nicht ACPI-konform. Die ACPI-Spezifikation sagt, `_STA` dürfe für ein auf einem aufzählbaren Bus wie PCI vorhandenes Gerät nicht `Zero` liefern. Die SSDT wurde lokal mit ACPICA iASL kompiliert. Das bestätigt nur die ASL-Syntax, nicht das Verhalten von macOS. Nicht auf `OC_EFI` installieren. Falls getestet wird, dann nur auf der Test-EFI mit Wiederherstellungsmöglichkeit und nach Bestätigung, dass der H200 weiterhin erscheint.
+This experiment is intentionally not ACPI-compliant. The ACPI specification
+says `_STA` must not return `Zero` for a device on an enumerable bus such as
+PCI. The SSDT was compiled locally with ACPICA iASL; that checks ASL syntax,
+not macOS behavior. Do not install it on `OC_EFI`. If testing, use only the
+test EFI, keep a recovery path, and confirm the H200 remains visible.
 
-Am 15.12.2026 wurde die kompilierte AML-Datei nach `OC_RTX_TEST/EFI/OC/ACPI` kopiert und dort als einziger neuer Eintrag in `ACPI -> Add` aktiviert. Vorher wurden `config.plist` und der bestehende ACPI-Ordner nach `work/efi-backups/OC_RTX_TEST-before-H200-STA-20261215` gesichert. `plutil -lint` meldete die EFI-Konfiguration als gültig. Nach dem Neustart war der H200 im PCI-Baum als `pci1000,72` bei `2:0:0` sichtbar. In IOService und IODeviceTree fehlten sowohl `built-in` als auch `acpi-path`; im IOACPIPlane wurde kein H200-Knoten gefunden. Der Test bestätigt damit auf dieser Hardware, dass die PCI-Erkennung den H200 ohne das `built-in`-Property neu anlegt. `OC_EFI` wurde nicht verändert.
+On 2026-12-15, the compiled AML was copied to
+`OC_RTX_TEST/EFI/OC/ACPI` and enabled as the only new entry in `ACPI -> Add`.
+Beforehand, `config.plist` and the existing ACPI folder were backed up to
+`work/efi-backups/OC_RTX_TEST-before-H200-STA-20261215`. `plutil -lint`
+reported a valid EFI configuration. After reboot, the H200 appeared in the
+PCI tree as `pci1000,72` at `2:0:0`. Both `built-in` and `acpi-path` were absent
+in IOService and IODeviceTree, and no H200 node appeared in IOACPIPlane. On
+this hardware, the test confirms that PCI discovery recreates the H200
+without the `built-in` property. `OC_EFI` was not changed.
 
-Erwartetes Ergebnis bei Erfolg: In IODeviceTree und IOService bleibt `pci1000,72` unter `PEG1` sichtbar, die H200-Funktion hat kein eigenes `built-in`. Dieser Teil ist nach dem Neustart bestätigt. Der DEXT muss separat aktiviert werden, um zu prüfen, ob der provider-entitlements-Fehler damit entfällt. Falls die Funktion verschwindet oder andere Geräte betroffen sind, die SSDT aus der Testkonfiguration entfernen.
+Expected result: `pci1000,72` remains visible under `PEG1` in IODeviceTree and
+IOService, while the H200 function has no `built-in` property. This part was
+confirmed after reboot. Activate the DEXT separately to check whether the
+provider-entitlements error is resolved. If the device disappears or other
+devices are affected, remove the SSDT from the test configuration.
 
-## Reproduktion
+## Reproduction
 
-Mit iASL DSDT und SSDTs aus demselben Dump disassemblieren. Bei gemeinsamer Disassemblierung können doppelte ACPI-Namen die externe Auflösung verhindern. Im vorliegenden Fall wurden die Tabellen einzeln zusätzlich disassembliert. Im Scope `\_SB.PCI0.PEG1` und `\_SB.PCI0.PEG1.PEGP` nach `_DSM`, `_RMV` und den zurückgegebenen Eigenschaften suchen.
+Disassemble the DSDT and SSDTs from the same dump with iASL. Disassembling all
+tables together can prevent external resolution because of duplicate ACPI
+names. In this case, the tables were also disassembled individually. Search
+the `\_SB.PCI0.PEG1` and `\_SB.PCI0.PEG1.PEGP` scopes for `_DSM`, `_RMV`, and
+the properties they return.
 
-## Hotplug und externes Storage
+## Hotplug and external storage
 
-Im veröffentlichten IOPCIFamily-Stand `4822b27` wertet `IOPCIIsHotplugPort` das ACPI-Objekt `_RMV` aus und kann den Port als Hotplug einstufen. Diese Einstufung und die DriverKit-Prüfung auf `built-in` sind getrennte Schritte. `IOPCIBridge.cpp` verweist ausdrücklich auf die Einstufung durch den Platform Expert bei der Registrierung. Ein Zusammenhang, der das Entfernen von `built-in` durch `_RMV` garantiert, ist damit nicht belegt.
+In published IOPCIFamily revision `4822b27`, `IOPCIIsHotplugPort` evaluates
+the ACPI `_RMV` object and may classify a port as hotplug-capable. This
+classification and the DriverKit `built-in` check are separate steps.
+`IOPCIBridge.cpp` explicitly refers to classification by the Platform Expert
+during registration. This does not establish that `_RMV` removes
+`built-in`.
 
-Apple dokumentiert `Physical Interconnect Location = External` für bereits gestartete Storage-Treiber an Thunderbolt. Diese Eigenschaft steuert die Behandlung von Storage und löst die vorherige PCI-Entitlement-Prüfung nicht. `IOPCITunnelCompatible` signalisiert Unterstützung für echte Thunderbolt-Verbindungen.
+Apple documents `Physical Interconnect Location = External` for storage
+drivers that have already started over Thunderbolt. This property controls
+storage treatment and does not resolve the preceding PCI entitlement check.
+`IOPCITunnelCompatible` indicates support for actual Thunderbolt connections.
 
-Quellen
+## Sources
 
 - [IOPCIConfigurator.cpp](https://github.com/apple-oss-distributions/IOPCIFamily/blob/4822b27/IOPCIConfigurator.cpp)
 - [IOPCIBridge.cpp](https://github.com/apple-oss-distributions/IOPCIFamily/blob/4822b27/IOPCIBridge.cpp)

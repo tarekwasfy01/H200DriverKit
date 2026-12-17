@@ -1,30 +1,39 @@
 # H200 DriverKit
 
-Experimenteller macOS-DriverKit-Treiber für Dell H200 im IT-Modus
-(PCI `1000:0072`, Subsystem `1028:1f1c`). Der DEXT verwendet den gemeinsamen
-MPI2/SCSI-Kern aus `src/`. Die ältere KEXT-Implementierung bleibt im Repository
-für Vergleiche erhalten.
+Experimental macOS DriverKit driver for the Dell H200 in IT mode (PCI
+`1000:0072`, subsystem `1028:1f1c`). The DEXT uses the shared MPI2/SCSI core in
+`src/`. The older KEXT implementation remains in the repository for comparison.
 
-**Hardwarestatus (2026-12-17):** Build 19 (`0.4.15`) ist unter macOS 26.7.4 aktiviert. Die PCI-Personality matcht den H200 (`1000:0072`, Subsystem `1028:1f1c`); die IORegistry zeigt für den H200 kein `built-in`-Property. Der DriverKit-Server startet, aber der Kernel meldet nach rund 66 Sekunden `start(... ) fail`. Das Prozess-Sample wurde mehrere Minuten nach dem fehlgeschlagenen Start aufgenommen und zeigt einen untätigen Server-Thread; es lokalisiert den ursprünglichen Hänger nicht. `diskutil list` zeigt keine H200-Laufwerke, und es wurden keine Platten beschrieben. Build 20 (`0.4.16`) ergänzt Lifecycle-Marker vor und nach dem SCSI-Framework-Start sowie Diagnosen für die Controller-Startphasen. Der Build ist lokal kompiliert, aber noch nicht signiert oder aktiviert.
+**Hardware status (2026-12-17):** Build 19 (`0.4.15`) started at 18:11:27.5
+and macOS reported `start(pci1000,72) fail` at 18:12:33.0, about 65.5 seconds
+later. Its diagnostic archive contained no phase logs that identify the last
+successful operation, so the duration only correlates with the former
+60-second waits; it does not prove which timeout fired. Build 20 (`0.4.16/20`)
+was later reported as `[activated enabled]` after the stale Build-19 process
+was stopped. That state does not prove that Build 20 bound to the H200 or
+initialized the IOC. The latest supplied IORegistry summary showed
+`pci1000,72` without H200Driver or SCSI target children and `busy 0`. The
+changes currently in this checkout have only been built locally; they have not
+been signed, installed, activated, or tested on hardware.
 
-**Deactivate** sendet eine Deaktivierungsanfrage an macOS. Für v0.4.9
-akzeptierte macOS die Anfrage, verschob den Abschluss aber auf den nächsten
-Neustart. Im Log verweigerte `kernelmanagerd` das Beenden mit Code 38.
-Der Treiber erhielt keinen `Stop`-Aufruf. Bei einer erforderlichen
-Autorisierung öffnet die App die Systemeinstellungen.
+The host app's **Deactivate** action requests deactivation from macOS. For
+v0.4.9, macOS accepted the request but deferred completion until reboot.
+`kernelmanagerd` refused to stop the extension with code 38, and the driver
+received no `Stop` call. If authorization is required, the app opens System
+Settings.
 
-Der aktuelle Bring-up-Build hat Debug-Logging aktiviert. Schreibende und
-unbekannte SCSI-Befehle bleiben standardmäßig gesperrt. Trotzdem kann ein
-Hardwaretest Controller und angeschlossene Laufwerke kurz offline nehmen.
-Keine System-, EFI- oder OpenCore-Laufwerke am H200 für einen Ersttest verwenden.
+The bring-up build enables debug logging. The current DEXT code permits only
+its read-only CDB allowlist and rejects every host-to-target data transfer;
+`H200WritableSASAddress` does not enable writes. A hardware test can still
+briefly take the controller and attached drives offline. Do not use system,
+EFI, or OpenCore drives on the H200 for an initial test.
 
-Der letzte Crashreport bestätigte einen Cleanup-Absturz durch
-`Cancel(nullptr)`; beide Dispatch-Source-Cancel-Aufrufe verwenden nun gültige
-No-op-Callbacks. Die Offline-Tests bestehen. Nach dem Neustart erneut
-`systemextensionsctl list`, den H200-Kernel-Log und den IORegistry-Unterbaum
-prüfen.
+The latest crash report confirmed a cleanup crash caused by `Cancel(nullptr)`;
+both dispatch-source cancellation calls now use valid no-op callbacks. Offline
+tests pass. After reboot, inspect `systemextensionsctl list`, the H200 kernel
+log, and its IORegistry subtree again.
 
-## Build und Prüfung
+## Build and verification
 
 ```sh
 ./tests/verify-offline.command
@@ -32,154 +41,147 @@ prüfen.
 ./tools/build-driverkit.sh --bringup --debug
 ```
 
-Der letzte Befehl erzeugt ein **unsigniertes** Entwicklungsbundle unter
-`build/driverkit/H200Host.app`. Er installiert oder aktiviert nichts.
-Ohne Optionen bleibt die Controller-Initialisierung deaktiviert.
-`--probe` erlaubt ausschließlich das Lesen von IOC Facts, `--bringup`
-aktiviert Initialisierung und SCSI, `--debug` ergänzt Diagnosemetadaten.
-Die Optionen beeinflussen nur das erzeugte Bundle.
+The last command creates an **unsigned** development bundle at
+`build/driverkit/H200Host.app`. It does not install or activate anything.
+Without options, controller initialization remains disabled. `--probe` only
+reads IOC Facts; `--bringup` enables initialization and SCSI; `--debug` adds
+diagnostic metadata. These options affect only the generated bundle.
 
-## Implementierung und Grenzen
+## Implementation and limitations
 
-- PCI-Matching, BAR-Zugriff, DMA, MSI, IOC-Initialisierung, Discovery und
-  SCSI-Completion sind im DriverKit-Adapter verdrahtet.
-- Die SCSI-Controller-Initialisierung meldet die erforderlichen
-  DMA-Grenzen an DriverKit. Der Adapter fordert einen Datenabschnitt pro
-  Auftrag mit vier Byte Ausrichtung an.
-- Task Management, Watchdog, Event-ACK und Topologieabgleich sind vorhanden.
-  Bei Fehlern wird I/O gestoppt und ein bestätigter IOC-Reset vor Freigabe
-  von DMA verlangt. Ein fehlgeschlagener Reset hält Speicher zurück.
-- Entfernte Target-IDs werden während derselben Sitzung nicht neu vergeben.
-  Bei ausgeschöpften IDs stoppt der Treiber die Verarbeitung.
-- Sleep/Wake versucht nach bestätigtem Reset und erneuter PCI-Prüfung eine
-  Wiederaufnahme mit stabilen Target-IDs. Bei Fehlern bleibt I/O gestoppt.
-  Dieser Pfad ist nur offline geprüft.
-- Schreibende und unbekannte CDBs sind standardmäßig gesperrt. Eine einzelne
-  SAS-Adresse lässt sich über `H200WritableSASAddress` in der Personality
-  freigeben. Nur eine ausdrücklich identifizierte entbehrliche Testplatte
-  eintragen. Das ist keine Garantie gegen Firmware- oder Gerätefehler.
-- Laufzeitverhalten, Signing, Aktivierung, DMA-Kohärenz und echte
-  Hotplug-/Recovery-Abläufe bleiben auf Hardware zu prüfen.
+- The DriverKit adapter implements PCI matching, BAR access, DMA, MSI, IOC
+  initialization, discovery, and SCSI completion.
+- SCSI controller initialization reports the required DMA constraints to
+  DriverKit. The adapter requests one four-byte-aligned data segment per task.
+- Task management, watchdog, event ACK, and topology reconciliation are
+  implemented. On failure, I/O stops and DMA is released only after a
+  confirmed IOC reset. If reset cannot be confirmed, memory is retained.
+- Removed target IDs are not reused during the same session. Processing stops
+  if target IDs are exhausted.
+- Sleep/wake attempts to resume with stable target IDs after a confirmed reset
+  and PCI revalidation. I/O remains stopped on failure. This path has only
+  been checked offline.
+- The DriverKit adapter is strictly read-only: it rejects host-to-target data
+  transfers and every CDB outside its explicit read-only allowlist. The
+  `H200WritableSASAddress` personality key is not honored by this build.
+- Runtime behavior, signing, activation, DMA coherency, and real hotplug and
+  recovery paths still need hardware verification.
 
-## Entwicklungssignatur
+## Development signing
 
-Für die Signatur werden ein gültiges lokales Code-Signing-Zertifikat sowie
-passende DriverKit- und Host-Development-Profile benötigt. Die Profile und
-privaten Schlüssel gehören nicht ins Repository.
+Signing requires a valid local code-signing certificate and matching DriverKit
+and host development profiles. Keep profiles and private keys out of this
+repository.
 
 ```sh
-./tools/sign-development.py --identity "NAME DER SIGNIERIDENTITÄT" \
-  --driver-profile /pfad/zum/driver.provisionprofile \
-  --host-profile /pfad/zum/host.provisionprofile
+./tools/sign-development.py --identity "SIGNING IDENTITY NAME" \
+  --driver-profile /path/to/driver.provisionprofile \
+  --host-profile /path/to/host.provisionprofile
 ```
 
-Die Ausgabe liegt unter `build/signed/H200Host.app`. Das Skript schreibt die
-Entitlements als XML-Plist, erzeugt XML- und DER-Slots und prüft die CMS-
-Signatur, das Profilzertifikat sowie die eingebetteten Werte. Diese lokale
-Prüfung trennt kryptografische Integrität von macOS' System-Trustprüfung.
-`codesign --verify` prüft zusätzlich den aktuellen System-Trust, der auf dem
-Testrechner derzeit fehlschlägt. Apple prüft die tatsächliche Berechtigung
-bei der Aktivierung. Die Host-App bietet eine manuelle Aktivierung und
-Deaktivierung. Eine Development-Signatur erlaubt keine allgemeine Verteilung.
+The output is written to `build/signed/H200Host.app`. The script writes XML
+plist entitlements, generates XML and DER slots, and verifies the CMS
+signature, profile certificate, and embedded values. This local check
+separates cryptographic integrity from macOS system trust. `codesign --verify`
+also checks current system trust, which currently fails on the test machine.
+Apple checks the actual authorization during activation. The host app provides
+manual activation and deactivation. A development signature does not permit
+general distribution.
 
 ```sh
 ./tools/verify-signed.py build/signed/H200Host.app
 ```
 
-Liegt die lokale Signieridentität als Schlüssel und Zertifikat vor, kann
-`tools/sign-with-temporary-keychain.py` diese für die Signatur vorübergehend
-importieren. Die Optionen zeigt `--help`. Das Skript entfernt den temporären
-Schlüsselbund anschließend und stellt die Suchliste wieder her. Schlüssel und
-Profile dürfen außerhalb des Repositories verbleiben.
+If the local signing identity is available as a certificate and key,
+`tools/sign-with-temporary-keychain.py` can import it into a temporary
+keychain. Run `--help` for options. The script removes the temporary keychain
+and restores the search list afterward. Keep keys and profiles outside the
+repository.
 
-Signierte lokale Bundles und Profile liegen unter `build/` und werden nicht
-versioniert. `--probe` führt keine IOC-Initialisierung aus. Auch die Probe
-benötigt eine System-Extension-Aktivierung. `--bringup` kann den Controller
-initialisieren und bei Fehlern zurücksetzen. Vor einem Hardwaretest alle
-angeschlossenen Laufwerke eindeutig identifizieren.
+Signed local bundles and profiles belong under `build/` and are not versioned.
+`--probe` does not initialize the IOC, but still requires system-extension
+activation. `--bringup` may initialize the controller and reset it after
+errors. Identify every attached drive before a hardware test.
 
-## Diagnose
+## Diagnostics
 
 ```sh
 ./tools/collect-boot-logs.py
 ```
 
-Der Sammler exportiert H200-Meldungen der ersten zehn Minuten nach dem Start lokal nach
-`~/Library/Logs/H200DriverKit` und behält höchstens zehn Dateien für bis
-zu 30 Tage. Der Treiberschalter `H200Debug` ergänzt Metadaten ohne
-SCSI-Datenpuffer. Die System-Logaufbewahrung und Zugriffsrechte können
-Einträge begrenzen. Mit `--full-boot` kann die gesamte Sitzung abgefragt
-werden. Die Abfrage kann bei großen Logarchiven das Zeitlimit erreichen.
+The collector exports H200 messages from the first ten minutes after startup
+to `~/Library/Logs/H200DriverKit`. It retains at most ten files for up to 30
+days. The `H200Debug` driver switch adds metadata without SCSI data buffers.
+System log retention and permissions may limit entries. `--full-boot` queries
+the entire session; large log archives may exceed the query timeout.
 
-Für eine Sammlung bei jeder Benutzeranmeldung lässt sich der LaunchAgent
-optional installieren und wieder entfernen.
+To collect logs at every user login, optionally install and remove the
+LaunchAgent:
 
 ```sh
 ./tools/install-boot-logger.py install
 ./tools/install-boot-logger.py remove
 ```
 
-Die Installation wurde beim Build nicht vorgenommen. Vor dem Verschieben des
-Checkouts den Agent entfernen und am neuen Ort erneut installieren.
+The agent was not installed by the build. If the checkout moves, remove the
+agent and install it again from the new location.
 
-## Struktur und Lizenzen
+## Layout and licenses
 
-- `src/` – gemeinsamer Protokollkern und älterer KEXT-Adapter
-- `driverkit/` – DEXT, Host-App, Entitlements und Kompatibilitätsheader
-- `H200DriverKit.xcodeproj/` – Xcode-Projekt
-- `tests/` – Offline-Simulationen und Prüfungen
-- `vendor/mpi2/` – MPI2-Header
-- `licenses/`, `NOTICE`, `LICENSE` – Upstream-Hinweise und BSD-2-Clause
+- `src/` — shared protocol core and older KEXT adapter
+- `driverkit/` — DEXT, host app, entitlements, and compatibility headers
+- `H200DriverKit.xcodeproj/` — Xcode project
+- `tests/` — offline simulations and checks
+- `vendor/mpi2/` — MPI2 headers
+- `licenses/`, `NOTICE`, `LICENSE` — upstream notices and BSD-2-Clause license
 
-Die älteren KEXT-Dokumente unter `docs/` beschreiben den separaten
-KEXT-Prototyp und dessen Testverfahren.
+The older KEXT documents under `docs/` describe a separate KEXT prototype and
+its test procedure.
 
-## KEXT-Testbuild
+## KEXT test build
 
 ```sh
 ./tools/build-kext-readonly.sh
 ./tools/check-kext.sh
 ```
 
-Der Build aktiviert ausschließlich den H200-SCSI-Pfad mit gesperrten
-schreibenden CDBs und aktiviertem Debug-Logging. Er installiert nichts.
-`check-kext.sh` führt `kmutil print-diagnostics` ohne Staging aus. Beim
-lokalen unsignierten Build meldet macOS ungültige Dateieigentümer und eine
-fehlende Signatur. Die Symbolauflösung weist außerdem auf zwei Referenzen
-aus `com.apple.kpi.private` hin. Dieser KEXT ist für eine reguläre Verteilung
-noch ungeeignet. Ein KEXT-Ladeversuch wurde nicht durchgeführt. Ein regulärer
-KEXT-Test auf aktuellen macOS-Versionen erfordert Systemfreigabe und meist
-einen Neustart. Die EFI bleibt unverändert.
+The build enables only the H200 SCSI path, blocks write CDBs, and enables debug
+logging. It does not install anything. `check-kext.sh` runs
+`kmutil print-diagnostics` without staging. For the local unsigned build,
+macOS reports invalid file ownership and a missing signature. Symbol
+resolution also points to two references in `com.apple.kpi.private`. This
+KEXT is not ready for ordinary distribution. No KEXT load was attempted. A
+regular KEXT test on current macOS versions requires system authorization and
+usually a reboot. The EFI remains unchanged.
 
-## PCI-Freigabe auf dem getesteten System
+## PCI authorization on the test system
 
-Version 0.4.0 begrenzt das PCI-Entitlement auf `1000:0072`. Beim Start meldete
-macOS weiterhin `provider entitlements check failed`. Der H200 besitzt in
-IORegistry eine `built-in`-Property mit dem Wert `00`. Die veröffentlichte
-[Apple-Implementierung von IOPCIDevice](https://github.com/apple-oss-distributions/IOPCIFamily/blob/main/IOPCIDevice.cpp)
-prüft an dieser Stelle auf die Existenz der Property und verlangt zusätzlich
-`com.apple.developer.driverkit.builtin`. Das lokale Profil enthält diese
-Freigabe nicht. Ob Apple sie für dieses Projekt erteilen kann, muss Apple
-bestätigen. Der veröffentlichte Quellstand muss dem installierten Kernel nicht
-vollständig entsprechen. Die EFI blieb unverändert. Die aktivierte Erweiterung
-lief nach der PCI-Ablehnung nicht. Ihre Deaktivierung erforderte eine weitere
-macOS-Autorisierung und wurde nicht abgeschlossen.
+Version 0.4.0 limits the PCI entitlement to `1000:0072`. At startup, macOS
+still reported `provider entitlements check failed`. IORegistry showed a
+`built-in` property with value `00` on the H200. The published
+[IOPCIDevice implementation in IOPCIFamily](https://github.com/apple-oss-distributions/IOPCIFamily/blob/main/IOPCIDevice.cpp)
+checks whether the property exists and also requires
+`com.apple.developer.driverkit.builtin`. The local profile does not include
+that authorization. Apple must confirm whether it can be granted for this
+project. The published source may not exactly match the installed kernel. The
+EFI was not changed. The activated extension did not run after PCI
+authorization was denied, and deactivation required an additional macOS
+authorization that was not completed.
 
-Eine lesende Zusammenfassung ohne Seriennummern oder rohe Systemlogs liefert
-`./tools/diagnose-h200.py`. Für eine Anfrage bei Apple eignen sich die PCI-ID,
-Subsystem-ID, die `built-in`-Eigenschaft und die genannte Fehlermeldung. Die
-Anfrage sollte klären, ob eine passende DriverKit-Builtin-Freigabe für diese
-Hardware erhältlich ist.
+For a read-only summary without serial numbers or raw system logs, run
+`./tools/diagnose-h200.py`. For an Apple support request, include the PCI ID,
+subsystem ID, `built-in` property, and error message. Ask whether the required
+DriverKit built-in authorization is available for this hardware.
 
-Falls Apple den String `com.apple.developer.driverkit.builtin` im
-PCI-Entitlement des Entwicklungsprofils gewährt, kann die Signatur mit
-`--builtin` bei `tools/sign-development.py` oder
-`tools/sign-with-temporary-keychain.py` erstellt werden. Ohne diese Freigabe
-bricht die Signierung ab. `tools/verify-signed.py --builtin <App>` prüft die
-Variante. Eine bloße Änderung der Entitlements-Datei erteilt keine Berechtigung.
+If Apple grants `com.apple.developer.driverkit.builtin` in the development
+profile's PCI entitlement, signing can be performed with `--builtin` using
+`tools/sign-development.py` or `tools/sign-with-temporary-keychain.py`.
+Signing aborts without that authorization. Use
+`tools/verify-signed.py --builtin <App>` to verify the result. Editing an
+entitlements file does not grant authorization.
 
-Für Apple eignet sich folgende Anfrage im
-[Developer Support](https://developer.apple.com/contact/)
+Suggested [Apple Developer Support](https://developer.apple.com/contact/)
+request:
 
 > Our development-signed PCI/SCSI DriverKit extension matches a Dell H200
 > (PCI 1000:0072, subsystem 1028:1f1c). macOS reports “provider entitlements

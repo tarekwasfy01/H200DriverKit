@@ -44,20 +44,24 @@ public:
         }
 
         memset(reply, 0, replyCapacity);
+        // Bound the entire handshake, not each doorbell phase independently.
+        // A per-phase timeout multiplied by request words can keep the
+        // framework's synchronous Start RPC blocked for a minute or more.
+        unsigned remainingMs = timeoutMs;
         registers_.write(MPI2_HOST_INTERRUPT_STATUS_OFFSET, 0);
         registers_.write(MPI2_DOORBELL_OFFSET,
             (MPI2_FUNCTION_HANDSHAKE << MPI2_DOORBELL_FUNCTION_SHIFT) |
             (static_cast<uint32_t>(requestBytes / 4) <<
              MPI2_DOORBELL_ADD_DWORDS_SHIFT));
 
-        if (!waitInterrupt(MPI2_HIS_IOC2SYS_DB_STATUS, true, timeoutMs)) {
+        if (!waitInterrupt(MPI2_HIS_IOC2SYS_DB_STATUS, true, remainingMs)) {
             return failure_;
         }
         doorbell = registers_.read(MPI2_DOORBELL_OFFSET);
         if (doorbell == UINT32_MAX) return MPIHandshakeResult::unavailable;
         if (!(doorbell & MPI2_DOORBELL_USED)) return MPIHandshakeResult::badReply;
         registers_.write(MPI2_HOST_INTERRUPT_STATUS_OFFSET, 0);
-        if (!waitInterrupt(MPI2_HIS_SYS2IOC_DB_STATUS, false, timeoutMs)) {
+        if (!waitInterrupt(MPI2_HIS_SYS2IOC_DB_STATUS, false, remainingMs)) {
             return failure_;
         }
 
@@ -65,14 +69,14 @@ public:
         for (size_t offset = 0; offset < requestBytes; offset += 4) {
             const uint32_t word = OSReadLittleInt32(requestBytesPtr, offset);
             registers_.write(MPI2_DOORBELL_OFFSET, word);
-            if (!waitInterrupt(MPI2_HIS_SYS2IOC_DB_STATUS, false, timeoutMs)) {
+            if (!waitInterrupt(MPI2_HIS_SYS2IOC_DB_STATUS, false, remainingMs)) {
                 return failure_;
             }
         }
 
         auto *reply16 = static_cast<uint16_t *>(reply);
         for (unsigned index = 0; index < 2; ++index) {
-            if (!waitInterrupt(MPI2_HIS_IOC2SYS_DB_STATUS, true, timeoutMs)) {
+            if (!waitInterrupt(MPI2_HIS_IOC2SYS_DB_STATUS, true, remainingMs)) {
                 return failure_;
             }
             reply16[index] = OSSwapHostToLittleInt16(static_cast<uint16_t>(
@@ -88,7 +92,7 @@ public:
         const size_t consumeHalfWords = totalHalfWords > writableHalfWords
             ? writableHalfWords : totalHalfWords;
         for (size_t index = 2; index < consumeHalfWords; ++index) {
-            if (!waitInterrupt(MPI2_HIS_IOC2SYS_DB_STATUS, true, timeoutMs)) {
+            if (!waitInterrupt(MPI2_HIS_IOC2SYS_DB_STATUS, true, remainingMs)) {
                 return failure_;
             }
             reply16[index] = OSSwapHostToLittleInt16(static_cast<uint16_t>(
@@ -96,7 +100,7 @@ public:
             registers_.write(MPI2_HOST_INTERRUPT_STATUS_OFFSET, 0);
         }
         for (size_t index = consumeHalfWords; index < totalHalfWords; ++index) {
-            if (!waitInterrupt(MPI2_HIS_IOC2SYS_DB_STATUS, true, timeoutMs)) {
+            if (!waitInterrupt(MPI2_HIS_IOC2SYS_DB_STATUS, true, remainingMs)) {
                 return failure_;
             }
             (void)registers_.read(MPI2_DOORBELL_OFFSET);
@@ -104,7 +108,7 @@ public:
         }
         replyBytes = messageWords * 4;
 
-        if (!waitInterrupt(MPI2_HIS_IOC2SYS_DB_STATUS, true, timeoutMs)) {
+        if (!waitInterrupt(MPI2_HIS_IOC2SYS_DB_STATUS, true, remainingMs)) {
             return failure_;
         }
         doorbell = registers_.read(MPI2_DOORBELL_OFFSET);
@@ -116,8 +120,8 @@ public:
     }
 
 private:
-    bool waitInterrupt(uint32_t mask, bool set, unsigned timeoutMs) {
-        for (unsigned elapsed = 0; elapsed < timeoutMs; ++elapsed) {
+    bool waitInterrupt(uint32_t mask, bool set, unsigned &remainingMs) {
+        while (remainingMs) {
             const uint32_t status = registers_.read(MPI2_HOST_INTERRUPT_STATUS_OFFSET);
             const uint32_t doorbell = registers_.read(MPI2_DOORBELL_OFFSET);
             if (status == UINT32_MAX || doorbell == UINT32_MAX) {
@@ -130,6 +134,7 @@ private:
             }
             if (((status & mask) != 0) == set) return true;
             IOSleep(1);
+            --remainingMs;
         }
         failure_ = MPIHandshakeResult::timeout;
         return false;

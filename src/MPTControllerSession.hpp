@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #pragma once
 #include <os/log.h>
+#include <time.h>
 #include "IOCFacts.hpp"
 #include "IOCInit.hpp"
 #include "IOCReset.hpp"
@@ -34,13 +35,24 @@ public:
 
     // Resume preserves target IDs and the retired-ID set from the same
     // service instance. A new service starts with an empty map.
-    MPTSessionResult start(bool resume = false) {
+    MPTSessionResult start(bool resume = false, bool deferDiscovery = false) {
         if (iocMayOwnDMA_ || running_) return MPTSessionResult::alreadyStarted;
         const uint32_t doorbell = registers_.read(MPI2_DOORBELL_OFFSET);
         if (doorbell == UINT32_MAX || (doorbell & MPI2_DOORBELL_USED) ||
             (doorbell & MPI2_IOC_STATE_MASK) != MPI2_IOC_STATE_READY)
             return MPTSessionResult::notReady;
-        if (IOCFactsReader<Registers>(registers_).read(facts_) != FactsResult::success)
+        if (!resume) {
+            memset(targets_, 0, sizeof(targets_));
+            memset(scratch_, 0, sizeof(scratch_));
+            memset(usedTargetIDs_, 0, sizeof(usedTargetIDs_));
+        }
+        const uint64_t factsStartedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        os_log(OS_LOG_DEFAULT, "H200 phase=IOCFacts start");
+        const FactsResult factsResult = IOCFactsReader<Registers>(registers_).read(facts_);
+        os_log(OS_LOG_DEFAULT, "H200 phase=IOCFacts done status=%u duration_ms=%llu",
+            static_cast<unsigned>(factsResult),
+            static_cast<unsigned long long>((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - factsStartedAt) / 1000000ULL));
+        if (factsResult != FactsResult::success)
             return MPTSessionResult::factsFailed;
         MPTRequestSlotLayout layout{};
         if (!Queues::requestLayout(facts_, layout) ||
@@ -48,36 +60,35 @@ public:
             return MPTSessionResult::invalidCredits;
         ackSMID_ = layout.eventAckSMID;
         taskManagementSMID_ = layout.taskManagementSMID;
+        const uint64_t initStartedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        os_log(OS_LOG_DEFAULT, "H200 phase=IOC_INIT start");
         const auto init = initializer_.initialize(facts_);
+        os_log(OS_LOG_DEFAULT, "H200 phase=IOC_INIT %s status=%u duration_ms=%llu",
+            init == IOCInitResult::success ? "operational" : "failed",
+            static_cast<unsigned>(init),
+            static_cast<unsigned long long>((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - initStartedAt) / 1000000ULL));
         iocMayOwnDMA_ = initializer_.initialized() || initializer_.retainsDmaForRecovery();
         if (init != IOCInitResult::success) return MPTSessionResult::initFailed;
         if (!config_.enableSASDiscovery())
             return MPTSessionResult::discoveryEnableFailed;
-        if (!config_.waitForDiscovery(60000))
-            return MPTSessionResult::discoveryWaitFailed;
-        SASDeviceList discovered{};
-        SASDeviceDiscovery discovery(config_);
-        const bool enumerated = discovery.enumerate([&discovered](const SASDeviceRecord &record) {
+        if (!deferDiscovery) {
+            if (!config_.waitForDiscovery(60000))
+                return MPTSessionResult::discoveryWaitFailed;
+            SASDeviceList discovered{};
+            SASDeviceDiscovery discovery(config_);
+            const bool enumerated = discovery.enumerate([&discovered](const SASDeviceRecord &record) {
                 return discovered.append(record);
             });
-        if (!enumerated) {
-            os_log(OS_LOG_DEFAULT, "H200 discovery: SAS device enumeration failed pages=%u devices=%u doorbell=%08x",
-                discovery.pagesVisited(), discovered.count,
-                registers_.read(MPI2_DOORBELL_OFFSET));
-            return MPTSessionResult::topologyFailed;
+            if (!enumerated || !SASDeviceTargetMap::rebuild(targets_, discovered, scratch_,
+                                                             resume ? usedTargetIDs_ : nullptr))
+                return MPTSessionResult::topologyFailed;
+            memcpy(targets_, scratch_, sizeof(targets_));
+            if (!resume) memset(usedTargetIDs_, 0, sizeof(usedTargetIDs_));
+            for (unsigned id = 1; id < 128; ++id)
+                if (targets_[id].eligibleSCSITarget()) usedTargetIDs_[id] = true;
         }
-        if (!SASDeviceTargetMap::rebuild(targets_, discovered, scratch_,
-                                          resume ? usedTargetIDs_ : nullptr)) {
-            os_log(OS_LOG_DEFAULT, "H200 discovery: target map rejected devices=%u resume=%u",
-                discovered.count, resume);
-            return MPTSessionResult::topologyFailed;
-        }
-        os_log(OS_LOG_DEFAULT, "H200 discovery: topology complete devices=%u pages=%u",
-            discovered.count, discovery.pagesVisited());
-        memcpy(targets_, scratch_, sizeof(targets_));
-        if (!resume) memset(usedTargetIDs_, 0, sizeof(usedTargetIDs_));
-        for (unsigned id = 1; id < 128; ++id)
-            if (targets_[id].eligibleSCSITarget()) usedTargetIDs_[id] = true;
+        // The DEXT opts into deferred discovery so its synchronous DriverKit
+        // Start RPC never waits for the event/reply work it must service.
         running_ = true;
         return MPTSessionResult::success;
     }
@@ -102,7 +113,8 @@ public:
     // Caller has stopped submissions, drained all SCSI tasks and owns the
     // reply consumer exclusively. Preserve IDs for surviving SAS addresses.
     bool refreshTopologyAfterDrain() {
-        if (!running_ || slots_.activeCount() || !config_.idleForPolledConfig()) return false;
+        if (!running_ || slots_.activeCount() || !config_.idleForPolledConfig() ||
+            !config_.discoveryCompleteAndAcksDrained()) return false;
         SASDeviceList discovered{};
         SASDeviceDiscovery discovery(config_);
         if (!discovery.enumerate([&discovered](const SASDeviceRecord &record) {
@@ -112,6 +124,10 @@ public:
         for (unsigned id = 1; id < 128; ++id)
             if (targets_[id].eligibleSCSITarget()) usedTargetIDs_[id] = true;
         return true;
+    }
+
+    bool discoveryCompleteAndAcksDrained() const {
+        return config_.discoveryCompleteAndAcksDrained();
     }
 
     bool running() const { return running_; }

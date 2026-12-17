@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <libkern/OSByteOrder.h>
 
@@ -78,6 +79,7 @@ inline bool MPTEventNotificationIsValid(
     const size_t eventDataBytes = static_cast<size_t>(
         OSSwapLittleToHostInt16(event->EventDataLength)) * 4;
     return event->Function == MPI2_FUNCTION_EVENT_NOTIFICATION &&
+        event->AckRequired <= MPI2_EVENT_NOTIFICATION_ACK_REQUIRED &&
         messageBytes >= offsetof(MPI2_EVENT_NOTIFICATION_REPLY, EventData) &&
         messageBytes <= capacity &&
         offsetof(MPI2_EVENT_NOTIFICATION_REPLY, EventData) + eventDataBytes <=
@@ -90,6 +92,9 @@ inline MPTSASDiscoveryStatus MPTGetSASDiscoveryStatus(
         return MPTSASDiscoveryStatus::invalid;
     if (OSSwapLittleToHostInt16(event->Event) != MPI2_EVENT_SAS_DISCOVERY)
         return MPTSASDiscoveryStatus::other;
+    if ((OSSwapLittleToHostInt16(event->IOCStatus) & MPI2_IOCSTATUS_MASK) !=
+        MPI2_IOCSTATUS_SUCCESS)
+        return MPTSASDiscoveryStatus::invalid;
     if (static_cast<size_t>(OSSwapLittleToHostInt16(event->EventDataLength)) * 4 <
         sizeof(MPI2_EVENT_DATA_SAS_DISCOVERY))
         return MPTSASDiscoveryStatus::invalid;
@@ -106,6 +111,58 @@ inline bool MPTIsSASDiscoveryComplete(const MPI2_EVENT_NOTIFICATION_REPLY *event
                                       size_t capacity) {
     return MPTGetSASDiscoveryStatus(event, capacity) ==
            MPTSASDiscoveryStatus::complete;
+}
+
+struct MPTSASTopologySummary {
+    uint16_t expanderHandle = 0;
+    uint8_t physicalPort = 0;
+    uint8_t numPhys = 0;
+    uint8_t expanderStatus = 0;
+    uint8_t startPhy = 0;
+    uint8_t numEntries = 0;
+    unsigned changedPhys = 0;
+};
+
+// FreeBSD mps_sas defers topology work out of the event path, then refreshes
+// SAS device pages. Decode only enough of this variable-length event to
+// validate it and schedule that same deferred refresh in the platform layer.
+inline bool MPTDecodeSASTopologyChange(
+    const MPI2_EVENT_NOTIFICATION_REPLY *event, size_t capacity,
+    MPTSASTopologySummary &summary) {
+    if (!MPTEventNotificationIsValid(event, capacity) ||
+        OSSwapLittleToHostInt16(event->Event) != MPI2_EVENT_SAS_TOPOLOGY_CHANGE_LIST)
+        return false;
+    const size_t dataBytes = static_cast<size_t>(
+        OSSwapLittleToHostInt16(event->EventDataLength)) * 4;
+    constexpr size_t headerBytes = offsetof(MPI2_EVENT_DATA_SAS_TOPOLOGY_CHANGE_LIST, PHY);
+    if (dataBytes < headerBytes) return false;
+    const auto *data = reinterpret_cast<const uint8_t *>(event->EventData);
+    summary = {};
+    memcpy(&summary.expanderHandle, data + 2, sizeof(summary.expanderHandle));
+    summary.expanderHandle = OSSwapLittleToHostInt16(summary.expanderHandle);
+    summary.numPhys = data[4];
+    summary.expanderStatus = data[10];
+    summary.numEntries = data[8];
+    summary.startPhy = data[9];
+    summary.physicalPort = data[11];
+    const size_t entryBytes = static_cast<size_t>(summary.numEntries) *
+        sizeof(MPI2_EVENT_SAS_TOPO_PHY_ENTRY);
+    if (entryBytes > dataBytes - headerBytes ||
+        summary.startPhy > summary.numPhys ||
+        summary.numEntries > summary.numPhys - summary.startPhy)
+        return false;
+    for (unsigned index = 0; index < summary.numEntries; ++index) {
+        const uint8_t reason = data[headerBytes +
+            index * sizeof(MPI2_EVENT_SAS_TOPO_PHY_ENTRY) + 3] &
+            MPI2_EVENT_SAS_TOPO_RC_MASK;
+        if (reason != MPI2_EVENT_SAS_TOPO_RC_NO_CHANGE) ++summary.changedPhys;
+    }
+    return true;
+}
+
+inline bool MPTTopologySummaryRequiresRescan(const MPTSASTopologySummary &summary) {
+    return summary.changedPhys != 0 ||
+        summary.expanderStatus != MPI2_EVENT_SAS_TOPO_ES_NO_EXPANDER;
 }
 
 inline bool MPTEventAckReplyIsSuccess(const MPI2_EVENT_ACK_REPLY *reply,

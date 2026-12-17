@@ -1,69 +1,140 @@
-# H200-Treiber: Statusmatrix und Abarbeitung
+# H200 driver: status matrix and work log
 
-**Historische KEXT-Matrix:** Dieses Dokument beschreibt den älteren KEXT-Prototyp und ist nicht der aktuelle DriverKit-/System-Extension-Status. Für den gegenwärtigen Stand siehe [README](../README.md). Angaben zu EFI-Mounts und Aktivierung weiter unten stammen aus dem damaligen KEXT-Arbeitsstand.
+**Historical KEXT matrix:** This document describes the older KEXT prototype,
+not the current DriverKit/system-extension status. See the [README](../README.md)
+for the current status. EFI mount and activation notes below are from the
+historical KEXT work.
 
-Stand: 2026-12-15. Zielhardware ist die ermittelte Dell-Karte `1000:0072`, Subsystem `1028:1f1c` (SAS2008, MPI-2, IT-Modus), unter Intel-macOS. Der Quellstand ist ein experimenteller x86_64-Kext. „Build-geprüft“ bedeutet SDK-/Link-/Simulatorprüfung, nicht erfolgreiche Hardwarefunktion.
+Status date: 2026-12-15. Target hardware is the identified Dell card
+`1000:0072`, subsystem `1028:1f1c` (SAS2008, MPI-2, IT mode) under Intel macOS.
+The source is an experimental x86_64 KEXT. “Build-verified” means SDK, link,
+or simulator checks passed; it does not mean the driver worked on hardware.
 
-## Letzter Upstream-Abgleich
+## Latest upstream review
 
-- Die aktuelle, ausschließlich lesende PCI-Abfrage bestätigt `1000:0072`, Subsystem `1028:1f1c`, Klasse `010700` und 65.536 Byte bei BAR-Register `0x14`. Unter dem PCI-Gerät wurden keine Treiber-Kinder angezeigt. Interrupt-Controller werden von IORegistry angeboten, ihre Zustellung bleibt ungeprüft. Ergebnis in `work/h200-pci-summary.json`.
-- Beide Kext-Einstiegspfade prüfen jetzt die gesamte benötigte Registerspanne bis einschließlich des Request-Post-Registers bei `0xc4`.
+- The latest read-only PCI query confirms `1000:0072`, subsystem `1028:1f1c`,
+  class `010700`, and 65,536 bytes at BAR register `0x14`. No driver children
+  appeared under the PCI device. IORegistry advertises interrupt controllers,
+  but delivery has not been tested. Result: `work/h200-pci-summary.json`.
+- Both KEXT entry paths now validate the full required register span through
+  the request-post register at `0xc4`.
+- Malformed CONFIG replies keep their command slot until a confirmed reset.
+  Six failure modes, DMA allocation failures, and ambiguous IOC initialization
+  are simulated.
+- 100,000 deterministic protocol mutations and 22 standalone header checks
+  pass. SCSI address replies are checked for device handle and data/sense
+  lengths before a task is released. Invalid replies trigger IOC recovery.
+- Task-management replies are also checked against the device handle and task
+  type. Invalid mappings trigger recovery. The simulator checks abort,
+  rejection, wrong mappings, and multiple ring wraps.
+- After a reply timeout, task-management slots remain reserved until a
+  confirmed IOC reset. Late replies therefore cannot be assigned to a new
+  task. State transitions have been checked offline.
+- The IOC simulation also checks event ACKs, malformed events, and chained SGL
+  transfers. Unknown discovery reason codes are not treated as completion.
+- An integrated IOC simulator checks shared driver components, including
+  CONFIG, SCSI, error replies, and reset. It exposed a missing 16-byte
+  alignment between DMA sub-pools. All 252 layout combinations pass strict
+  sanitizers. See [Controller Simulation](CONTROLLER-SIMULATION.md).
+- After a confirmed IOC reset, the software reply-ring index is reset to zero.
+  A simulator case checks ring restart.
+- SCSI requests with an external SGL chain set `ChainOffset` to the first chain
+  entry. Without a chain credit, the driver reports and uses at most one DMA
+  segment.
+- CONFIG headers are read without a device address. End of SAS enumeration is
+  recognized on the actual page read. Larger compatible pages are copied only
+  up to known fields.
+- Invalid reply descriptors and unexpected SMIDs trigger IOC recovery.
+- `tests/verify-offline.command` passed with both simulators under ASan/UBSan,
+  x86_64 build, `kmutil`, and plist checks. The new package is under
+  `work/first-test/target-0-debug-on/`.
+- Testing on the physical H200 is still pending. The latest attempt to mount
+  `OC_EFI` failed. No EFI was changed and no KEXT was loaded in that run.
+- The CONFIG simulator checks headers, larger extended pages, enumeration end,
+  and errors. An additional test checks volume mapping and protection using
+  simulated IORegistry and `diskutil` data. Mapping on real hardware remains
+  unverified.
 
-- Beschädigte CONFIG-Antworten behalten den Auftragsslot bis zum bestätigten Reset. Sechs Fehlerarten sowie DMA-Allokationsfehler und mehrdeutiges IOC-Init sind simuliert.
+## Feature matrix
 
-- 100.000 deterministische Protokollmutationen und 22 eigenständige Header-Prüfungen bestehen. SCSI-Adressantworten werden vor Freigabe des Tasks auf Gerätehandle sowie Daten- und Sense-Längen geprüft. Ungültige Antworten führen zur IOC-Recovery.
-
-- Task-Management-Antworten werden zusätzlich gegen Gerätehandle und Auftragsart geprüft. Fehlerhafte Zuordnungen lösen Recovery aus. Der Simulator prüft Abort, Ablehnung, falsche Zuordnung und mehrere Ring-Umläufe.
-
-- Task-Management-Slots bleiben nach einem Antwort-Timeout bis zum bestätigten IOC-Reset gesperrt. Verspätete Antworten können dadurch keinem neuen Auftrag zugeordnet werden. Die Zustandsübergänge sind offline geprüft.
-- Die IOC-Simulation prüft jetzt auch Event-ACKs, fehlerhafte Events und verkettete SGL-Transfers. Unbekannte Discovery-ReasonCodes werden nicht als Abschluss gewertet.
-
-- Ein integrierter IOC-Simulator prüft die gemeinsam genutzten Treiberbausteine einschließlich CONFIG, SCSI, Fehlerantwort und Reset. Dabei wurde eine fehlende 16-Byte-Ausrichtung der DMA-Teilpools korrigiert. 252 Layout-Kombinationen bestehen mit strikten Sanitizern. Siehe [Controller-Simulation](CONTROLLER-SIMULATION.md).
-
-- Nach bestätigtem IOC-Reset wird der Softwareindex des Reply-Rings auf null gesetzt. Ein Simulatorfall prüft den Neustart des Rings.
-- SCSI-Anfragen mit externer SGL-Kette setzen `ChainOffset` auf den ersten Chain-Eintrag. Ohne Chain-Credit meldet und nutzt der Treiber höchstens ein DMA-Segment.
-- CONFIG-Header werden ohne Geräteadresse gelesen. Das Ende der SAS-Aufzählung wird erst beim eigentlichen Seitenzugriff erkannt. Größere kompatible Seiten werden auf die bekannten Felder begrenzt kopiert.
-- Ungültige Reply-Deskriptoren und unerwartete SMIDs lösen IOC-Recovery aus.
-- `tests/verify-offline.command` bestand mit beiden Simulatoren unter ASan/UBSan, x86_64-Build, `kmutil` und Plist-Prüfungen. Das neue Paket liegt unter `work/first-test/target-0-debug-on/`.
-- Die Prüfung am echten H200 steht weiter aus. Der letzte EFI-Mountversuch für `OC_EFI` schlug fehl. Es wurde für diesen Durchgang keine EFI geändert und kein Kext geladen.
-- Der CONFIG-Simulator prüft Header, größere erweiterte Seiten, Aufzählungsende und Fehler. Ein zusätzlicher Test prüft die Volume-Zuordnung und Sperren mit simulierten IORegistry- und `diskutil`-Daten. Die Zuordnung auf echter Hardware bleibt offen.
-
-## Funktionsmatrix
-
-| Bereich | Implementiert | Verifiziert | Offen / nächste Aktion | Status |
+| Area | Implemented | Verified | Open / next action | Status |
 |---|---|---|---|---|
-| Upstream-Basis | FreeBSD `mps` als MPI-2/SAS2008-Basis; Apple IOSCSIParallelFamily und MacKernelSDK als API-/ABI-Referenz; OpenBSD, Linux und illumos als Vergleich | Lokale Checkout-Hashes stimmen mit [Upstream.md](Upstream.md) überein; BSD-2-Clause-Hinweise in `NOTICE` | Für neue Übernahmen Lizenz und Protokollsemantik je Änderung weiter prüfen; GPL/CDDL nicht kopieren | Erledigt für den bestehenden Umfang |
-| PCI-Match und BAR | Exaktes Match auf Dell H200 `1000:0072`/`1028:1f1c`; BAR1-Mapping; Memory-Decoding-Prüfung; Bus Mastering bei Bedarf | Aktuelle IORegistry bestätigt `1000:0072`, Subsystem `1028:1f1c`, SAS-Klasse `010700` und 64-KiB-BAR | BAR-Mapping durch Kext, Ownership und Bus Mastering noch nicht geprüft; weitere PCI-IDs sind nicht freigegeben | PCI-Erkennung bestätigt, Treiberpfad offen |
-| IOC Facts / Doorbell | PIO IOC-Facts-Handshake, READY-/FAULT-/Busy-/Timeout-Prüfung und IOC-Init | Fake-IOC-Simulation, Build | Mit echter Firmwareversion und IOC-Zustand gegenprüfen | Implementiert, Hardware offen |
-| DMA | Control-DMA über `IOBufferMemoryDescriptor` + `IODMACommand`, auf eine 32-Bit-IOVA beschränkt; SCSI-DMA über Apple Task-`IODMACommand` mit 64-Bit-SGEs | Encoder-/Grenzwerttests, Build | IOMMU-Mapping, Kohärenz, Alignment und Bus-DMA-Verhalten am Host-HBA prüfen | Implementiert, Hardware offen |
-| Request-/Reply-Queues | MPI2 IOC-Init-Ringe, High-Priority-SMID, normale SMIDs, Event-ACK-SMID, Reply-Free-Recycling; minimale Reply-Frame-Größe wird für alle verwendeten Antworttypen geprüft | Queue-Layout- und Simulatorprüfungen, Build | Reale Ringindizes, Descriptor-Formate und Cache-Sichtbarkeit prüfen; kein Ring-Hardwaretest | Implementiert, Hardware offen |
-| Scatter/Gather | Inline-SGE für ein Segment; pro SMID 4-KiB-Kette für bis zu 341 12-Byte-SGEs | ASan/UBSan-Grenztest mit exakt 341 SGEs | Chain-Semantik/MaxChainDepth gegen Firmware und reale große Transfers testen | Implementiert, Hardware offen |
-| CONFIG / Event-ACK | Polled CONFIG-Page-Transport; Eventregistrierung; Port Enable; Discovery-Warten; ACK-Prüfung und Drain | ACK-Status-/Drain-Tests; eigener FIFO mit 1024 Einträgen, Voll-/Leerzustand und Wraparound unter ASan/UBSan; Build | Vollständigen CONFIG-/Event-Ring mit Fake-IOC modellieren; reale Reihenfolge und Firmwareantworten prüfen | Implementiert, Protokollsimulation teilweise offen |
-| SAS-Erkennung / Targets | SAS Device Page 0; GET_NEXT_HANDLE; bis 4096 Seiten; monotone Handle-Prüfung; bis 127 SCSI-Targets; stabile SAS-Adresse-zu-Target-Zuordnung | SAS-Sequenz-, Expander-/Seitenzahl-, Duplikat- und Target-Map-Tests | Laufwerke, Expander, SATA-Geräte, Ab-/Anstecken und Gerätewechsel testen | Implementiert, Hardware offen |
-| SCSI-Befehle | CDB bis 32 Byte, Richtung, LUN, Task-Attribut, Mapping, Submit, Status/Transfercount, Autosense; fail-closed Read-only-Filter mit einzelner, expliziter SAS-Target-Ausnahme | Builder-/Reply-/Kurztransfer-Simulatoren; Read-only-Allowlist lässt nur definierte Inquiry/Capacity/Read-Kommandos durch; gezielte Freigabe lässt unbekannte/schreibende CDBs nur an der konfigurierten Target-ID zu; Target-Policy unter ASan/UBSan | Lesende Laufwerks-I/O und temporäre Datei-I/O je H200-Volume; Stromausfall-/Flush-Dauerhaltbarkeit bleibt offen | Implementiert, Hardware offen |
-| Interrupts / Completion | Shared-IRQ-Filter, Reply-Post-Queue, Address-Reply und SCSI-Success-Verarbeitung | Build; kein Workloop-/IRQ-Modell | MSI/MSI-X bzw. Shared INTx, Interruptlast, verlorene/ungültige Deskriptoren und Race-Bedingungen testen | Implementiert, Hardware offen |
-| Task Management | Abort Task, Abort Task Set, Clear ACA/Task Set, LUN Reset, Target Reset; High-Priority-Credit und begrenzte Wartezeit | Request-/Reply-Encoder/-Decoder und LUN-Grenzwerte simuliert | SAM-Verhalten, Task-Drain und Rennen mit Completion/Timeout auf Firmware testen | Implementiert, Firmware offen |
-| Timeout-/CONFIG-Recovery | Erst ABORT_TASK, danach IOC Message Unit Reset; nach bestätigtem READY werden CONFIG-Discovery-/ACK-Zustand und hängender CONFIG-SMID zurückgesetzt; DMA wird nur nach bestätigt gestopptem IOC freigegeben, sonst absichtlich gepinnt. CONFIG- und Event-ACK-Fehler lösen Reset-Recovery aus | Reset-Handshake-Simulation, Build | Fehler-Injektion für echte IOC-Zustände, Recovery und spätere Stop-/Unload-Sicherheit | Implementiert, Hardware offen |
-| SAS-Hotplug | HBA-Interrupts maskieren; CONFIG-Neuerkennung in niedrig priorisiertem Thread-Call; Target-Abgleich im Command Gate | Build; keine Thread-/Workloop-Simulation | Thread-Call gegen Stop/Start/Terminate und echte Hotplug-Events validieren | Implementiert, Lebenszyklusprüfung offen |
-| Stop / Power / Suspend | Stop maskiert Interrupts; Terminate wartet auf Hotplug-Thread-Call und baut DMA sicher ab | Build | Sleep/Wake, PCI-Power-States, wiederholte Stop/Start- und Kernel-Exit-Szenarien prüfen; explizite PM-Policy offen | Teilweise |
-| Paketierung / Aktivierung | Kext-Bundle, `Info.plist`, SAS-Personality standardmäßig gesperrt; Testbundle mit SAS an, `H200ReadOnly=true` und Target 0 (keine Schreibfreigabe) | Debug-on Ziel-0-Bundle frisch gebaut; x86_64, `kmutil`, Plists und Simulatorprüfungen erfolgreich; OpenCore-Installer/Backup/Rollback vorbereitet | Aktuelles `disk2s3` ist laut `diskutil` OC_EFI, lässt sich aber nicht mounten und wird mit 0 B Gesamtgröße gemeldet; vor Installation Dateisystem nur lesend prüfen/reparieren, danach OC_EFI gezielt booten | Paket bereit, EFI-Mount blockiert |
-| Debug / Boot-Logs | Schalter `H200Debug` standardmäßig aus; im Testbundle ein/aus wählbar; Debug-Spuren für PCI, Doorbell/IOC-Facts, Queue-Aufbau, Discovery, Targets, SCSI-Metadaten/Completions, IRQ, Task-Management, Hotplug und Recovery | x86_64-Build; Logs enthalten keine CDB-Payloads oder Datenpuffer; privater LaunchAgent läuft, erster Bootdatensatz unter `~/Library/Logs/H200Probe/boot-365005.tar.gz` erstellt und Archivinhalt geprüft; System Profiler/Unified Log begrenzt | Live-Log-Qualität am H200 validieren | Implementiert, Hardware offen |
-| Hardware- und Datenintegrität | Noch keine Hardwareausführung | Keine; Kext ist nicht geladen, erstes Bootarchiv enthält nur Baseline-Daten | EFI-Dateisystem wieder mountbar machen; anschließend Read-only-Discovery mit angeschlossenen H200-Platten; danach je Volume Zuordnung prüfen und Datei-I/O nur auf einem Target pro Durchlauf; Reset-/Hotplug-Fehlerfälle separat | Blockiert durch nicht mountbare OC_EFI |
+| Upstream foundation | FreeBSD `mps` for MPI-2/SAS2008; Apple IOSCSIParallelFamily and MacKernelSDK for API/ABI reference; OpenBSD, Linux, and illumos for comparison | Local checkout hashes match [Upstream.md](Upstream.md); BSD-2-Clause notices in `NOTICE` | Review license and protocol semantics for each new change; do not copy GPL/CDDL code | Complete for current scope |
+| PCI match and BAR | Exact Dell H200 match `1000:0072`/`1028:1f1c`; BAR1 mapping; memory-decode check; bus mastering when needed | Current IORegistry confirms PCI ID, subsystem, SAS class `010700`, and 64-KiB BAR | KEXT BAR mapping, ownership, and bus mastering remain unverified; additional PCI IDs are not enabled | PCI device confirmed; driver path open |
+| IOC Facts / doorbell | PIO IOC Facts handshake; READY/FAULT/busy/timeout checks; IOC initialization | Fake IOC simulation and build | Compare with real firmware version and IOC state | Implemented; hardware pending |
+| DMA | Control DMA via `IOBufferMemoryDescriptor` and `IODMACommand`, limited to a 32-bit IOVA; SCSI DMA via Apple's task `IODMACommand` with 64-bit SGEs | Encoder/bounds tests and build | Check IOMMU mapping, coherency, alignment, and host HBA DMA behavior | Implemented; hardware pending |
+| Request/reply queues | MPI2 IOC-init rings, high-priority and normal SMIDs, event-ACK SMID, reply-free recycling; validate minimum reply-frame size for every used reply type | Queue-layout and simulator checks; build | Check real ring indices, descriptors, and cache visibility; no ring hardware test | Implemented; hardware pending |
+| Scatter/gather | Inline SGE for one segment; 4-KiB chain per SMID for up to 341 12-byte SGEs | ASan/UBSan boundary test with exactly 341 SGEs | Test chain semantics/MaxChainDepth against firmware and real large transfers | Implemented; hardware pending |
+| CONFIG / event ACK | Polled CONFIG-page transport, event registration, port enable, discovery wait, ACK validation and drain | ACK status/drain tests; 1024-entry FIFO capacity, empty/full, and wraparound under sanitizers; build | Model full CONFIG/event ring with fake IOC; check real ordering and firmware replies | Implemented; protocol simulation incomplete |
+| SAS discovery / targets | SAS Device Page 0, GET_NEXT_HANDLE, up to 4096 pages, monotonic handle validation, up to 127 SCSI targets, stable SAS-address-to-target mapping | SAS sequence, expander/page count, duplicate, and target-map tests | Test drives, expanders, SATA devices, unplug/replug, and device replacement | Implemented; hardware pending |
+| SCSI commands | CDB up to 32 bytes, direction, LUN, task attribute, mapping, submission, status/transfer count, autosense; fail-closed read-only filter with one explicit SAS-target exception | Builder/reply/short-transfer simulators; allowlist permits only defined Inquiry/Capacity/Read commands; explicit authorization permits unknown/write CDBs only for configured target; target policy under sanitizers | Read-only drive I/O and temporary file I/O per H200 volume; power-loss/flush durability remains open | Implemented; hardware pending |
+| Interrupts / completion | Shared IRQ filter, reply-post queue, address replies, and SCSI success replies | Build; no workloop/IRQ model | Test MSI/MSI-X or shared INTx, interrupt load, lost/invalid descriptors, and races | Implemented; hardware pending |
+| Task management | Abort Task, Abort Task Set, Clear ACA/Task Set, LUN Reset, Target Reset; high-priority credit and bounded wait | Request/reply encoder/decoder and LUN bounds simulated | Test SAM behavior, task drain, and completion/timeout races on firmware | Implemented; firmware pending |
+| Timeout / CONFIG recovery | Try ABORT_TASK, then IOC Message Unit Reset; after READY, reset CONFIG discovery/ACK state and any stuck CONFIG SMID; release DMA only after IOC is confirmed stopped, otherwise pin it. CONFIG and event-ACK failures trigger reset recovery | Reset-handshake simulation and build | Inject failures for real IOC states; test recovery and later Stop/unload safety | Implemented; hardware pending |
+| SAS hotplug | Mask HBA interrupts; run CONFIG rediscovery in a low-priority thread call; reconcile targets in the command gate | Build; no thread/workloop simulation | Validate thread call against Stop/Start/Terminate and real hotplug events | Implemented; lifecycle check open |
+| Stop / power / suspend | Stop masks interrupts; termination waits for the hotplug thread call and releases DMA safely | Build | Test sleep/wake, PCI power states, repeated Stop/Start, and kernel exit; explicit PM policy remains open | Partial |
+| Packaging / activation | KEXT bundle and `Info.plist`; SAS personality disabled by default; test bundle enables SAS, sets `H200ReadOnly=true`, and uses target 0 (no write authorization) | Fresh debug-on target-0 bundle; x86_64, `kmutil`, plist, and simulator checks passed; OpenCore installer/backup/rollback prepared | `disk2s3` is `OC_EFI` per `diskutil`, but cannot be mounted and reports 0 B total size; diagnose filesystem read-only before installation, then explicitly boot `OC_EFI` | Package ready; EFI mount blocked |
+| Debug / boot logs | `H200Debug` defaults off and is selectable in test bundle; PCI, doorbell/IOC Facts, queues, discovery, targets, SCSI metadata/completions, IRQ, task management, hotplug, and recovery traces | x86_64 build; logs contain no CDB payload or data buffers; private LaunchAgent ran and created `~/Library/Logs/H200Probe/boot-365005.tar.gz`; archive contents checked; System Profiler/Unified Log have limits | Validate live log quality on H200 | Implemented; hardware pending |
+| Hardware / data integrity | No hardware run yet | None; KEXT is not loaded, first boot archive contains baseline data only | Make EFI mountable; run read-only discovery with H200 drives attached; map each volume; then file I/O on one target per run; test reset/hotplug failure cases separately | Blocked by unmountable `OC_EFI` |
 
-## Abarbeitung in diesem Durchgang
+## Work completed in that pass
 
-1. **SGL-Kapazität geprüft:** FreeBSD definiert das 64-Bit-SGE-Layout mit 12 Byte; 341 Einträge belegen 4092 Byte und passen in den 4-KiB-Pool. Compile-Time-Prüfung und Grenzwerttest mit 341 SGEs bestehen. Korrektur: Die zuvor genannte 256-SGE-Grenze beruhte auf einer falschen 16-Byte-Annahme.
-2. **CONFIG-Discovery-ACK:** Erfolgsstatusprüfung berichtigt; Discovery kehrt erst zurück, wenn Discovery abgeschlossen und alle ACKs bestätigt sind. Erfolgs-, Fehler-, Frame-Längen- und Drain-Helfer sind simuliert.
-3. **Topologie-Scan:** Seitenlimit von 128 auf 4096 erweitert, Handle-Fortschritt muss streng monoton sein, und veröffentlichbare Targets auf die reale ID-Kapazität 1–127 begrenzt. Tests mit 130 Nicht-Target-Seiten und wiederholtem Handle bestehen.
-4. **Reply-Frames und ACKs:** Queue-Aufbau lehnt zu kleine Firmware-Reply-Frames ab; CONFIG- und Laufzeit-ACKs prüfen Funktion, Status und Nachrichtenlänge. Beide ACK-Puffer fassen jetzt 1024 Ereignisse, passend zur maximalen Reply-Post-Queue; der echte Firmware-Burst bleibt ungetestet.
-5. **Reset-Recovery:** Nach bestätigtem READY werden veralteter CONFIG-Discovery-/ACK-Zustand und ein hängender CONFIG-SMID verworfen; CONFIG-/Event-ACK-Fehler starten Recovery. Die Recovery-Ausnahme verhindert, dass ein CONFIG-Kontext als SCSI-Task interpretiert wird.
-6. **Event-Validierung:** CONFIG- und Laufzeit-Eventpfad teilen jetzt dieselbe Prüfung für Function, Nachrichtenlänge und EventData-Länge; ungültige Laufzeit-Events führen in die IOC-Recovery. Malformed-Event-Simulation besteht.
-7. **ACK-Kapazität abgeglichen:** Beim Quelltextabgleich war der CONFIG-ACK-Puffer noch 256 Einträge groß, obwohl die Matrix und Laufzeitwarteschlange 1024 auswiesen. Auf 1024 erhöht, als FIFO-Komponente extrahiert und Kapazität, Voll-/Leerzustand, Überlauf sowie Wraparound simuliert. Damit kann der Puffer eine volle Reply-Post-Queue-Burstgröße aufnehmen; die reale Firmwarelast bleibt ungetestet.
-8. **Prüfungen:** x86_64-Kext gebaut; Simulator unter AddressSanitizer/UndefinedBehaviorSanitizer, `kmutil libraries` und `plutil -lint` erfolgreich. Aktuelles Artefakt: `work/build-matrix-pass/H200Probe.kext`.
-9. **Testschutz:** Ersttestpaket ist strikt lesend; Tests bestätigen, dass Schreib-/UNMAP-/Vendor-CDBs geblockt werden. Eine nicht-null `H200WriteTestTarget`-ID ermöglicht spätere Datei-I/O nur auf einem H200-Target; alle anderen Targets bleiben gefiltert.
-10. **Diagnose:** `H200Debug` ist Standard-aus und pro Testbundle umschaltbar. Debug-Ausgaben erfassen Initiierungs- und I/O-Metadaten, keine SCSI-Datenpuffer. Der eingerichtete LaunchAgent archiviert nach Benutzer-Login pro Boot Kernel-Logs, komplette IORegistry-, PCI- und Disk-Daten, behält zehn Starts/maximal 30 Tage und schreibt privat in `~/Library/Logs/H200Probe/`. Der erste Lauf ist mit `boot-365005.tar.gz` bestätigt; `system_profiler` und `log show` haben je 45 Sekunden Laufzeitlimit.
-11. **Ersttest-Werkzeuge:** Debug-Ziel-0-on/off- und Ziel-1-on-Bundles; OpenCore-Add-Merge mit gesicherter config.plist, dediziertem Installer und Rollback; read-only Geräteinventur, Boot-Log-Agent, manueller Logsammler und temporärer Datei-Schreib-/Readback-/Löschtest. Shell-Syntax, Plists, x86_64-Build, `kmutil` und Simulatorprüfungen bestanden. Das erste private Bootarchiv wurde erstellt. Die aktuelle Partition `disk2s3` ist als `OC_EFI` identifiziert, mountet aber nicht und weist in `diskutil info` 0 B Dateisystemgröße auf. Deshalb wurde kein Kext auf diese EFI geschrieben und kein Kext geladen.
+1. **SGL capacity:** FreeBSD defines the 64-bit SGE layout as 12 bytes; 341
+   entries occupy 4092 bytes and fit in the 4-KiB pool. Compile-time and
+   341-SGE boundary checks pass. The earlier 256-SGE limit came from an
+   incorrect 16-byte assumption.
+2. **CONFIG discovery ACK:** Corrected success-status validation. Discovery
+   returns only after discovery completes and all ACKs are confirmed. Success,
+   error, frame-length, and drain helpers are simulated.
+3. **Topology scan:** Raised page limit from 128 to 4096, requires strictly
+   increasing handles, and limits published targets to IDs 1–127. Tests with
+   130 non-target pages and repeated handles pass.
+4. **Reply frames and ACKs:** Queue setup rejects firmware reply frames that
+   are too small. CONFIG and runtime ACKs validate function, status, and
+   message length. Both ACK buffers now hold 1024 events, matching the maximum
+   reply-post-queue burst; real firmware bursts remain untested.
+5. **Reset recovery:** After confirmed READY, stale CONFIG discovery/ACK state
+   and a stuck CONFIG SMID are discarded. CONFIG/event-ACK errors start
+   recovery. A recovery exception prevents a CONFIG context from being treated
+   as a SCSI task.
+6. **Event validation:** CONFIG and runtime event paths share validation for
+   function, message length, and EventData length. Invalid runtime events
+   trigger IOC recovery. Malformed-event simulation passes.
+7. **ACK capacity:** Source review found the CONFIG ACK buffer still held 256
+   entries although the matrix and runtime queue specified 1024. It was
+   increased to 1024 and extracted as a FIFO component. Capacity, full/empty,
+   overflow, and wraparound are simulated. The real firmware load is untested.
+8. **Checks:** x86_64 KEXT built; simulator passed AddressSanitizer,
+   UndefinedBehaviorSanitizer, `kmutil libraries`, and `plutil -lint`. Current
+   artifact: `work/build-matrix-pass/H200Probe.kext`.
+9. **Test protection:** The first-test bundle is strictly read-only; tests
+   confirm write/UNMAP/vendor CDBs are blocked. A nonzero
+   `H200WriteTestTarget` permits later file I/O on one H200 target only; all
+   others remain filtered.
+10. **Diagnostics:** `H200Debug` defaults off and can be changed per test
+    bundle. Logs contain startup and I/O metadata, not SCSI data buffers. The
+    installed LaunchAgent archives kernel logs and full IORegistry, PCI, and
+    disk data after each user login, keeps ten boots/up to 30 days, and writes
+    privately to `~/Library/Logs/H200Probe/`. First run confirmed as
+    `boot-365005.tar.gz`; `system_profiler` and `log show` have 45-second
+    limits.
+11. **First-test tools:** Debug target-0 on/off and target-1-on bundles;
+    OpenCore Add merge with backed-up `config.plist`, dedicated installer and
+    rollback; read-only device inventory; boot-log agent; manual log
+    collector; and temporary file write/readback/delete test. Shell syntax,
+    plists, x86_64 build, `kmutil`, and simulator checks passed. The first
+    private boot archive was created. Current partition `disk2s3` is identified
+    as `OC_EFI` but cannot be mounted and reports a 0-byte filesystem in
+    `diskutil info`. No KEXT was written to that EFI or loaded.
 
-## Für Hardwaretest nötige Freigabeschritte
+## Prerequisites for hardware testing
 
-Die Projekt-Personality hat weiter `H200EnableSASDriver=false`; das getrennte Testbundle aktiviert SAS und setzt `H200ReadOnly=true`. Standardziel 0 hält alle Geräte lesend. Für Datei-I/O kann in einer späteren Testkopie eine einzelne Target-ID freigeschaltet werden; alle anderen Targets bleiben gefiltert. Der Kext wurde nicht geladen und keine EFI geändert. Vor dem Boot muss die Plattenzuordnung zum H200 im normalen Terminal inventarisiert werden: das Agent-Ausführungsfenster kann Apples DiskManagement-Framework nicht nutzen. Read-only- und Datei-I/O-Testwerkzeuge liegen in `tests/`; die Schritte stehen in [FIRST-HARDWARE-TEST.md](FIRST-HARDWARE-TEST.md). Reset/IRQ/Recovery/Hotplug können Verfügbarkeit beeinflussen. Ein vollständiger Funktionsnachweis braucht weitere gezielte Fehler- und Lebenszyklustests.
+The project personality still sets `H200EnableSASDriver=false`; the separate
+test bundle enables SAS and sets `H200ReadOnly=true`. Target 0 keeps all devices
+read-only. A later test copy can authorize one target ID for file I/O while
+filtering every other target. The KEXT was not loaded, and no EFI was changed.
+Before boot, inventory the H200 drive mapping in a regular Terminal: the agent
+execution context cannot use Apple's DiskManagement framework. Read-only and
+file-I/O test tools are in `tests/`; see [First Hardware Test](FIRST-HARDWARE-TEST.md).
+Reset/IRQ/recovery/hotplug may affect availability. A complete validation also
+needs targeted failure and lifecycle tests.

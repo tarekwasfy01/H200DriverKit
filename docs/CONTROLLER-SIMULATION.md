@@ -1,25 +1,52 @@
-# H200-Controller-Simulation
+# H200 controller simulation
 
-Der Test läuft vollständig im Benutzerprozess. Er verwendet die produktiven Treiber-Header für IOC Facts, Initialisierung, DMA-Queue-Layout, CONFIG, SAS-Erkennung, SCSI-Request-Aufbau, Submission und Reply-Verarbeitung. Ein synthetischer MPI2-IOC beantwortet Registerzugriffe und schreibt in einen simulierten DMA-Bereich. Zwei simulierte Laufwerke besitzen jeweils 4 KiB flüchtigen Speicher.
+The test runs entirely in user space. It uses production driver headers for
+IOC Facts, initialization, DMA queue layout, CONFIG, SAS discovery, SCSI
+request construction, submission, and reply processing. A synthetic MPI2 IOC
+responds to register accesses and writes into simulated DMA memory. Two
+simulated drives each provide 4 KiB of volatile storage.
 
-## Ausführen
+## Run
 
-Im Projektverzeichnis `./tests/smoke-controller.command` starten. Benötigt werden macOS und die Xcode Command Line Tools. Der Test läuft mit AddressSanitizer und UndefinedBehaviorSanitizer und bricht bei Fehlern ab.
+From the project directory, run `./tests/smoke-controller.command`. macOS and
+the Xcode Command Line Tools are required. The test uses AddressSanitizer and
+UndefinedBehaviorSanitizer and exits on failure.
 
-Der Test prüft IOC Facts und Init, Event-Abonnement, Port Enable, Discovery und ACK, die Erkennung zweier Targets, SCSI-Schreiben und -Lesen im simulierten Speicher, verkettete Scatter/Gather-Listen, Target-Isolation und CHECK CONDITION. Fehlerfälle umfassen verlorene CONFIG-Antworten, abgelehnte ACKs, fehlerhafte Events und verspätete Task-Management-Antworten. Reset und erneute Erkennung werden ebenfalls geprüft. Zusätzlich werden 252 Kombinationen aus Credits und Frame-Größen auf DMA-Ausrichtung geprüft.
+The test covers IOC Facts and initialization, event subscription, port enable,
+discovery and ACK, discovery of two targets, simulated SCSI reads and writes,
+chained scatter/gather lists, target isolation, and CHECK CONDITION. Failure
+cases include lost CONFIG replies, rejected ACKs, malformed events, and late
+task-management replies. Reset and rediscovery are also checked. In addition,
+252 credit/frame-size combinations are checked for DMA alignment.
 
-Der Simulator hält außerdem einen SCSI-Auftrag an und beantwortet einen priorisierten Abort. Er prüft abgelehnte und falsch zugeordnete Task-Management-Antworten sowie 1.152 Completions über mehrere Ring-Umläufe.
+The simulator also holds a SCSI task and responds to a high-priority abort. It
+checks rejected and misassigned task-management replies and 1,152 completions
+over multiple ring wraps.
 
-Weitere Fehlerfälle umfassen fehlgeschlagene DMA-Allokation, überschrittene 32-Bit-DMA-Grenzen, abgelehntes oder mehrdeutiges IOC-Init und sechs beschädigte CONFIG-Antworten. Bei unklarer Initialisierung oder Antwort bleibt der betroffene Speicher bis zum bestätigten Reset reserviert.
+Additional failure cases include DMA allocation failure, addresses beyond the
+32-bit DMA limit, rejected or ambiguous IOC initialization, and six malformed
+CONFIG replies. If initialization or a reply is ambiguous, affected memory
+remains reserved until a confirmed reset.
 
-## Mutationstests
+## Mutation tests
 
-`./tests/fuzz-protocol.command` prüft 100.000 deterministisch veränderte Antworten und Anfragen unter ASan/UBSan. `./tests/check-headers.command` prüft die eigenständige Übersetzbarkeit von 23 Protokoll-Headern. Beide sind Teil von `./tests/verify-offline.command`.
+`./tests/fuzz-protocol.command` checks 100,000 deterministically mutated
+replies and requests under ASan/UBSan. `./tests/check-headers.command` checks
+that 23 protocol headers compile independently. Both are part of
+`./tests/verify-offline.command`.
 
-SCSI-Adressantworten werden vor der DMA-Freigabe gegen Gerätehandle und angeforderte Daten- und Sense-Längen geprüft. Ungültige Antworten lösen Recovery aus.
+SCSI address replies are checked against the device handle and requested data
+and sense lengths before DMA is released. Invalid replies trigger recovery.
 
-## Grenzen
+## Limitations
 
-Die aktuelle PCI-Konfiguration lässt sich mit `/usr/bin/python3 tests/inventory-pci-readonly.py` erneut erfassen. Das Skript liest die IORegistry und zeigt IDs, BAR-Größen und angebotene Interrupt-Controller. Es greift auf keine MMIO-Register zu.
+Capture the current PCI configuration again with
+`/usr/bin/python3 tests/inventory-pci-readonly.py`. The script reads IORegistry
+and reports IDs, BAR sizes, and available interrupt controllers. It does not
+access MMIO registers.
 
-Der Test lädt kein Kext und emuliert keinen PCIe-Bus. Er prüft die gemeinsam genutzten C++-Bausteine, keine IOKit-Treiberinstanz. Interruptzustellung, echte DMA-/IOMMU-Kohärenz, macOS-Storage-Integration, Firmwareabweichungen, Sleep/Wake und Hotplug bleiben am realen Gerät zu prüfen. Die simulierten Daten und Firmwarewerte sind Testwerte.
+The test does not load a KEXT or emulate a PCIe bus. It checks shared C++
+components, not an IOKit driver instance. Interrupt delivery, real DMA/IOMMU
+coherency, macOS storage integration, firmware variations, sleep/wake, and
+hotplug still require testing on the actual device. Simulated data and
+firmware values are test fixtures.

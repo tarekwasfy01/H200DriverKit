@@ -1,27 +1,83 @@
-# MPT Treiber-Portierung
+# MPT driver porting map
 
-Der letzte Abgleich berücksichtigt zusätzlich die CONFIG-Header-/Leseabfolge aus FreeBSD `mps_config.c`, die Chain-Offsets aus OpenBSD `mpii.c` und Linux `mpt3sas_base.c` sowie den Neustart der Reply-Indizes nach einem bestätigten Reset. `config-check.cpp` simuliert den CONFIG-Transport mit echten Request- und Reply-Encodern. Die DMA-Grenzen werden aus `MaxChainDepth` abgeleitet. Die Prüfung am H200 steht aus.
+The latest review also considered the CONFIG header/read sequence from FreeBSD
+`mps_config.c`, chain offsets from OpenBSD `mpii.c` and Linux
+`mpt3sas_base.c`, and reply-index reset after a confirmed reset.
+`config-check.cpp` simulates CONFIG transport using the real request and reply
+encoders. DMA limits are derived from `MaxChainDepth`. Testing on the H200 is
+still pending.
 
-Die Quellbäume teilen das MPI-Protokoll, aber ihre Betriebssystemintegration ist nicht austauschbar. Der Port übernimmt Hardwareabläufe gezielt in kleine macOS-Module.
+The source trees share the MPI protocol, but their operating-system
+integrations are not interchangeable. This port adapts selected hardware
+operations into small macOS modules.
 
-| Referenz | Verwendung im Port | Nicht direkt übernehmen |
+| Reference | Use in this port | Do not copy directly |
 |---|---|---|
-| FreeBSD `mps` | Primäre Referenz für SAS2008, IOC-Fakten, Queue-Aufbau, IOC-Init, SGL-Chains, Request-Deskriptoren, Completion und SAS-Konfiguration. BSD-2-Clause-Code ist portiert; vollständiger Hinweis in `NOTICE`. | `bus_dma`, `bus_space`, CAM, `mtx`, Callouts und FreeBSD-Geräteverwaltung. |
-| Linux `mpt3sas` | Zweite Referenz für Generationen, Firmware-Fehler, Reply-Deskriptoren, Queue-Lebensdauer und Recovery. Linux-Treiber ist GPL-2.0-only. Für den BSD-lizenzierten/macOS-Code werden daraus nur unabhängig nachvollzogene Protokollinformationen verwendet, keine kopierten Implementierungsblöcke. | Linux-GPL-Code nicht in diesen BSD-2-Clause-Kext kopieren. Linux-SCSI-Midlayer, `pci_*`, `dma_*`, workqueues und Firmware-Recovery-Infrastruktur. |
-| OpenBSD `mpii` | Unabhängiger Vergleich für MPI-II Doorbell, PCI-IDs, inline SGE-Ketten und Geräteinitialisierung. ISC-Lizenz; bisher Referenz, kein Codeblock übernommen. | OpenBSD bus-space, bus-dma, autoconf und scsibus. |
-| illumos `mpt_sas` | Vergleich für SAS-Topologie, Hotplug und Geräte-Handles. CDDL. | Solaris DDI/DKI, SCSA, task queues und HBA-framework. CDDL-Code wird nicht in den BSD-lizenzierten Port kopiert. |
-| Apple `IOSCSIParallelFamily` | Ziel-API für Kext-Klasse, Target-Erzeugung, Parallel-Tasks und Taskabschluss. Apple Public Source License beachten. | Keine Übernahme der Familienimplementierung als eigener Treiber. Der HBA bleibt eine eigene Unterklasse. |
-| OpenCorePkg und MacKernelSDK | EFI-Injektion, Kext-Metadaten und Intel-Kernel-ABI vergleichen. OpenCorePkg ist BSD-3-Clause, MacKernelSDK-Checkout APSL-2.0. | Kein Treiberprotokoll und keine PCI-HBA-Implementierung; keine Quellcodeblöcke übernommen. |
+| FreeBSD `mps` | Primary SAS2008 reference for IOC Facts, queue setup, IOC initialization, SGL chains, request descriptors, completion, and SAS configuration. BSD-2-Clause code has been ported; full notice is in `NOTICE`. | `bus_dma`, `bus_space`, CAM, `mtx`, callouts, and FreeBSD device management. |
+| Linux `mpt3sas` | Secondary reference for generations, firmware errors, reply descriptors, queue lifetime, and recovery. The Linux driver is GPL-2.0-only. The BSD-licensed macOS code uses independently verified protocol information only; no implementation blocks are copied. | Do not copy GPL code into this BSD-2-Clause KEXT. Also exclude Linux SCSI midlayer, `pci_*`, `dma_*`, workqueues, and firmware recovery infrastructure. |
+| OpenBSD `mpii` | Independent comparison for MPI-II doorbell, PCI IDs, inline SGE chains, and device initialization. ISC licensed; reference only so far, no code blocks copied. | OpenBSD bus-space, bus-dma, autoconf, and scsibus. |
+| illumos `mpt_sas` | Comparison for SAS topology, hotplug, and device handles. CDDL licensed. | Solaris DDI/DKI, SCSA, task queues, and HBA framework. No CDDL code is copied into the BSD-licensed port. |
+| Apple `IOSCSIParallelFamily` | Target API for KEXT class, target creation, parallel tasks, and task completion. Observe the Apple Public Source License. | Do not copy the family implementation as a driver. The HBA remains its own subclass. |
+| OpenCorePkg and MacKernelSDK | EFI injection, KEXT metadata, and Intel kernel ABI comparisons. OpenCorePkg is BSD-3-Clause; the MacKernelSDK checkout is APSL-2.0. | No driver protocol or PCI HBA implementation; no source blocks copied. |
 
-## Portgrenzen
+## Port boundaries
 
-1. `Registers` kapselt MMIO-Registerzugriffe und Timeout-Abbruch.
-2. `KextDmaBuffer` fordert einen cache-inhibited `IOBufferMemoryDescriptor` an und mappt ihn über Apples `IODMACommand`/`IOMapper` auf eine einzelne 32-Bit-IOVA. Wenn das nicht gelingt, bricht die Initialisierung ab. SCSI-Nutzdaten verwenden Apples Task-`IODMACommand` und 64-Bit-SGEs.
-3. `MPIHandshake` portiert FreeBSDs synchronen Doorbell-Ablauf mit Reply-Längenprüfung und Drain bei übergroßen Antworten. `IOCInitializer` baut darauf IOC-Init auf und behält DMA nach mehrdeutigen Fehlern zurück, bis ein sicherer Reset bestätigt ist.
-4. `MPTConfigTransport` sendet nach IOC-Init polled CONFIG-Kommandos über Request-/Reply-Ringe und DMA-Page-Buffer. `SASDeviceDiscovery` liest Extended SAS Device Page 0, dekodiert Handles/SAS-Adressen/DeviceInfo und kennzeichnet präsentierte Endgeräte.
-5. Die `IOSCSIParallelInterfaceController`-Unterklasse liest CDB, LUN, Task-Attribut, Richtung, Länge und Apples Task-`IODMACommand` über geschützte Accessors. `IODMACommand::prepare` läuft außerhalb des Workloop-Gates; DMA-Constraints melden 64-Bit-Adressen, 341 Segmente, 16-MiB-Segmentgrenzen und 4-Byte-Ausrichtung; SMID-Vergabe, Request-Aufbau, Queue-Änderungen und MMIO-Submission laufen gated. `KextDataDma` bereitet das Kommando vor und bildet es auf 64-Bit-Segmente ab; `MPTScsiRequestBuilder` kodiert MPI2 Requests; der pure `MPTScsiSGE`-Encoder lässt sich mit Segment-, Chain-, Richtungs- und Grenzwertfällen im User-Space testen. Bei mehreren Segmenten nutzt er einen 4-KiB-DMA-Chain-Buffer pro SMID; 341 12-Byte-SGEs belegen 4092 Byte. Die Target-Zuordnung und Task-Completion sind integriert, aber noch nicht an Hardware geprüft.
-6. Timeout-Recovery versucht zunächst wie FreeBSD `mps` `ABORT_TASK` für den konkreten SMID und wartet auf dessen I/O-Completion; wenn Abort oder Completion fehlschlägt, sendet sie den MPI2 IOC Message Unit Reset und wartet auf READY. Erst danach werden die alten Queue-Adressen freigegeben und aktive Task-DMA-Mappings abgeschlossen. Ein Reset-Timeout lässt Tasks und DMA absichtlich erhalten; ein Hardwaretest muss diesen Fehlerpfad noch bestätigen.
+1. `Registers` encapsulates MMIO register access and timeout handling.
+2. `KextDmaBuffer` requests a cache-inhibited `IOBufferMemoryDescriptor` and
+   maps it through Apple's `IODMACommand`/`IOMapper` to one 32-bit IOVA. If
+   that fails, initialization stops. SCSI payloads use Apple's task
+   `IODMACommand` and 64-bit SGEs.
+3. `MPIHandshake` ports FreeBSD's synchronous doorbell flow, including reply
+   length checks and draining oversized replies. `IOCInitializer` builds IOC
+   initialization on top and retains DMA after ambiguous errors until a safe
+   reset is confirmed.
+4. After IOC initialization, `MPTConfigTransport` sends polled CONFIG commands
+   through request/reply rings and DMA page buffers. `SASDeviceDiscovery`
+   reads Extended SAS Device Page 0, decodes handles/SAS addresses/DeviceInfo,
+   and identifies present end devices.
+5. The `IOSCSIParallelInterfaceController` subclass reads CDB, LUN, task
+   attribute, direction, length, and Apple's task `IODMACommand` through
+   protected accessors. `IODMACommand::prepare` runs outside the workloop
+   gate. DMA constraints report 64-bit addresses, 341 segments, 16-MiB segment
+   limits, and four-byte alignment; SMID allocation, request construction,
+   queue changes, and MMIO submission run gated. `KextDataDma` prepares the
+   command and maps it to 64-bit segments; `MPTScsiRequestBuilder` encodes MPI2
+   requests. The pure `MPTScsiSGE` encoder can be tested in user space with
+   segment, chain, direction, and boundary cases. For multiple segments, it
+   uses one 4-KiB DMA chain buffer per SMID; 341 12-byte SGEs occupy 4092
+   bytes. Target mapping and task completion are integrated but not yet
+   hardware-tested.
+6. Timeout recovery first tries `ABORT_TASK` for the specific SMID, like
+   FreeBSD `mps`, and waits for its I/O completion. If abort or completion
+   fails, it sends the MPI2 IOC Message Unit Reset and waits for READY. Only
+   then are old queue addresses released and active task DMA mappings
+   completed. A reset timeout intentionally retains tasks and DMA; hardware
+   testing must still verify this failure path.
 
-## Integrationsstand
+## Integration status
 
-Vorhanden sind FreeBSD-MPI-Header, IOC Facts/Init Doorbell-Transport, DMA-Rückhaltepfad, polled CONFIG-Page-Transport, SAS Device Page 0 Decoder (Target-ID `0` bleibt als Initiator-ID reserviert; Geräte beginnen bei ID `1`; GET_NEXT_HANDLE startet bei `0xFFFF`; `CONFIG_INVALID_PAGE` beendet die Aufzählung regulär), Queue-/DMA-Pool, SCSI-Request-Builder, SMID-Tabelle, MMIO-Poster, Reply-Ring-Consumer, SCSI-Reply-Decoder mit Upstream-konformer Behandlung von `SCSI_DATA_UNDERRUN` und `SCSI_RECOVERED_ERROR`, Target-Zuordnung, Interrupt-Laufzeit, Workloop-Targetverwaltung für SAS-Hotplug und IOC-Reset-Recovery bei Timeouts. SAS-Events werden für Discovery registriert und quittiert; bei Timeout-Recovery werden Eventregistrierung, `PORT_ENABLE` und Discovery erneut ausgeführt. SAS-Topologie-/Gerätestatus-Events lösen nach idle I/O eine Neuabfrage aus; Targets werden über SAS-Adresse stabil zugeordnet, mit `kIOPropertySASAddressKey` veröffentlicht und per Apple-API erzeugt/entfernt. Dieser Workloop-/Hotplug-Pfad ist noch nicht am H200 validiert. Die Apple-Task-Management-Callbacks senden Abort Task, Abort Task Set, Clear ACA, Clear Task Set, Logical Unit Reset und Target Reset über einen reservierten High-Priority-SMID. Der Request-Pool trennt FreeBSD-konform High-Priority- und normale Credits; normale I/O-SMIDs starten nach den High-Priority-SMIDs. Sie warten auf IOC-Reply und auf das Leeren der betroffenen SCSI-SMIDs; bei Timeout wird IOC-Reset-Recovery ausgelöst. Nicht unterstützte/fehlgeschlagene Anforderungen melden `FUNCTION_REJECTED`. Diese Pfade sind nur gegen SDK und Simulator-Encoder/Reply-Decoder gebaut, nicht gegen Hardware oder Firmware validiert. Es gibt keine aktive SAS-Persönlichkeit und keine Hardwarevalidierung.
+The repository includes FreeBSD MPI headers, IOC Facts/Init doorbell
+transport, DMA retention path, polled CONFIG-page transport, SAS Device Page 0
+decoder (target ID `0` is reserved for the initiator; devices start at ID `1`;
+GET_NEXT_HANDLE starts at `0xFFFF`; `CONFIG_INVALID_PAGE` ends enumeration
+normally), queue/DMA pool, SCSI request builder, SMID table, MMIO poster,
+reply-ring consumer, SCSI reply decoder with upstream-compatible handling of
+`SCSI_DATA_UNDERRUN` and `SCSI_RECOVERED_ERROR`, target mapping, interrupt
+runtime, workloop target management for SAS hotplug, and IOC reset recovery on
+timeouts. SAS discovery events are registered and acknowledged. Timeout
+recovery re-registers events and repeats `PORT_ENABLE` and discovery.
+SAS topology/device-status events schedule a rescan after I/O becomes idle.
+Targets are mapped stably by SAS address, published with
+`kIOPropertySASAddressKey`, and created/removed through Apple's API. This
+workloop/hotplug path has not been validated on the H200.
+
+Apple task-management callbacks send Abort Task, Abort Task Set, Clear ACA,
+Clear Task Set, Logical Unit Reset, and Target Reset through a reserved
+high-priority SMID. The request pool separates high-priority credits from
+normal credits, following FreeBSD; normal I/O SMIDs begin after the
+high-priority SMIDs. These requests wait for the IOC reply and for affected
+SCSI SMIDs to drain. A timeout triggers IOC reset recovery. Unsupported or
+failed requests report `FUNCTION_REJECTED`. These paths have only been built
+against the SDK and simulator encoders/reply decoders; they have not been
+validated against hardware or firmware. There is no active SAS personality or
+hardware validation yet.

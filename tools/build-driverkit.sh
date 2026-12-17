@@ -34,7 +34,10 @@ flags=(-target x86_64-apple-driverkit24.0 -isysroot "$dk" -F "$frameworks"
        -Wno-unused-parameter -I "$gen" -I driverkit/compat
        -I driverkit/H200Driver -I src -I .)
 xcrun clang++ "${flags[@]}" -c driverkit/H200Driver/H200Driver.cpp -o "$gen/driver.o"
-xcrun clang++ "${flags[@]}" -c "$gen/H200Driver.iig.cpp" -o "$gen/iig.o"
+# IIG emits a void async sender whose generated local return status is not
+# consumed; keep all other warnings as errors for the generated translation unit.
+xcrun clang++ "${flags[@]}" -Wno-unused-but-set-variable \
+    -c "$gen/H200Driver.iig.cpp" -o "$gen/iig.o"
 xcrun clang++ "${flags[@]}" -c driverkit/H200Driver/DriverKitCoreCompile.cpp -o "$gen/core.o"
 xcrun clang++ -target x86_64-apple-driverkit24.0 -isysroot "$dk" -F "$frameworks" \
     -framework DriverKit -framework PCIDriverKit -framework SCSIControllerDriverKit \
@@ -65,7 +68,7 @@ personality['H200Debug']=sys.argv[5]=='1'
 (dext/'Info.plist').write_bytes(plistlib.dumps(info))
 (app/'Contents/Info.plist').write_bytes(plistlib.dumps({
     'CFBundleIdentifier':'com.tarekwasfy.h200','CFBundleExecutable':'H200Host',
-    'CFBundleName':'H200Host','CFBundlePackageType':'APPL','CFBundleVersion':'19',
+    'CFBundleName':'H200Host','CFBundlePackageType':'APPL','CFBundleVersion':'20',
     'CFBundleShortVersionString':'0.4.16','LSMinimumSystemVersion':'15.0',
     'NSPrincipalClass':'NSApplication','NSHighResolutionCapable':True}))
 PY
