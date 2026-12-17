@@ -55,7 +55,7 @@ def main():
                  "-in", str(pem), "-out", str(p12), "-passout", "env:H200_TEMP_P12_PASSWORD"], env=env)
             p12.chmod(0o600)
             run([SECURITY, "create-keychain", "-p", password, str(keychain)])
-            run([SECURITY, "list-keychains", "-d", "user", "-s", *original])
+            run([SECURITY, "list-keychains", "-d", "user", "-s", str(keychain), *original])
             run([SECURITY, "unlock-keychain", "-p", password, str(keychain)])
             run([SECURITY, "import", str(p12), "-k", str(keychain), "-P", password, "-T", "/usr/bin/codesign"])
             if args.intermediate_certificate:

@@ -9,12 +9,14 @@ import re
 import shutil
 import subprocess
 import tempfile
+import runpy
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER_ID = "com.tarekwasfy.h200.driver"
 HOST_ID = "com.tarekwasfy.h200"
 PCI_ENTITLEMENT = "com.apple.developer.driverkit.transport.pci"
 BUILTIN_ENTITLEMENT = "com.apple.developer.driverkit.builtin"
+CODE_SIGNATURE = runpy.run_path(str(ROOT / "tools/code_signature.py"))
 
 
 def run(*args, capture=False):
@@ -60,15 +62,6 @@ def profile_payload(profile_path):
     # Decode the signed payload locally. macOS validates Apple trust at activation.
     return plistlib.loads(run("/usr/bin/openssl", "smime", "-verify", "-noverify",
                               "-inform", "DER", "-in", str(profile_path), capture=True))
-
-
-def verify_certificate(bundle, profile_path):
-    allowed = profile_payload(profile_path).get("DeveloperCertificates", [])
-    with tempfile.TemporaryDirectory() as temp:
-        prefix = str(Path(temp) / "cert")
-        run("/usr/bin/codesign", "-d", "--extract-certificates=" + prefix, str(bundle), capture=True)
-        if Path(prefix + "0").read_bytes() not in allowed:
-            raise ValueError("Signing certificate is not authorized by the profile")
 
 
 def prepare(profile_path, template_path, bundle_id, include_builtin=False):
@@ -138,12 +131,18 @@ def main():
         for name, bundle, ent, profile in (("driver", driver, de, args.driver_profile),
                                            ("host", staging, he, args.host_profile)):
             path = Path(temp) / (name + ".plist")
-            path.write_bytes(plistlib.dumps(ent))
+            # Supply the documented XML property-list form explicitly instead
+            # of relying on codesign to coerce another plist representation.
+            path.write_bytes(plistlib.dumps(ent, fmt=plistlib.FMT_XML, sort_keys=True))
             keychain_args = ["--keychain", str(args.keychain)] if args.keychain else []
             run("/usr/bin/codesign", "--force", "--sign", args.identity, "--timestamp=none",
-                *keychain_args, "--options", "runtime", "--entitlements", str(path), str(bundle))
-            run("/usr/bin/codesign", "--verify", "--strict", str(bundle))
-            verify_certificate(bundle, profile)
+                *keychain_args, "--options", "runtime", "--generate-entitlement-der",
+                "--entitlements", str(path), str(bundle))
+            signed_entitlements = CODE_SIGNATURE["verify_signature_and_certificate"](
+                bundle / "Contents/MacOS/H200Host" if name == "host" else
+                bundle / "com.tarekwasfy.h200.driver", profile)
+            if signed_entitlements != ent:
+                raise ValueError("Embedded entitlements differ from the profile-authorized values")
         os.rename(staging, args.output)
     print("Signed development app:", args.output)
     print("No extension was installed or activated.")

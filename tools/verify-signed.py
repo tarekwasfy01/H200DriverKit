@@ -8,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SIGNING = runpy.run_path(str(ROOT / "tools/sign-development.py"))
+CODE_SIGNATURE = runpy.run_path(str(ROOT / "tools/code_signature.py"))
 
 
 def main():
@@ -17,23 +18,21 @@ def main():
     args = parser.parse_args()
     app = args.app.resolve()
     driver = app / "Contents/Library/SystemExtensions/com.tarekwasfy.h200.driver.dext"
-    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)], check=True)
     for bundle, profile, template, identifier in [
         (app, app / "Contents/embedded.provisionprofile", "Host.entitlements", SIGNING["HOST_ID"]),
         (driver, driver / "embedded.provisionprofile", "H200Driver.Development.entitlements", SIGNING["DRIVER_ID"]),
     ]:
         _, required = SIGNING["prepare"](profile, ROOT / "driverkit" / template, identifier,
                                        args.builtin and identifier == SIGNING["DRIVER_ID"])
-        result = subprocess.run(["/usr/bin/codesign", "-d", "--entitlements", ":-", str(bundle)],
-                                capture_output=True, check=True)
-        signed = plistlib.loads(result.stdout)
-        if any(signed.get(key) != value for key, value in required.items()):
+        executable = bundle / "Contents/MacOS/H200Host" if bundle == app else bundle / "com.tarekwasfy.h200.driver"
+        signed = CODE_SIGNATURE["verify_signature_and_certificate"](executable, profile)
+        if signed != required:
             raise ValueError("Signed entitlements differ from the provisioning profile")
-        SIGNING["verify_certificate"](bundle, profile)
     info = plistlib.loads((driver / "Info.plist").read_bytes())
     if not info.get("OSBundleUsageDescription"):
         raise ValueError("Missing driver usage description")
-    print("Nested signatures, profile entitlements and driver metadata verified")
+    print("CMS signatures, profile certificates, XML/DER entitlements and driver metadata verified")
+    print("macOS system trust evaluation is separate; run codesign --verify to check it")
 
 
 if __name__ == "__main__":

@@ -20,8 +20,13 @@ macOS-26.7.4-Trustfehler: `codesign --verify` meldet denselben
 `CSSMERR_TP_NOT_TRUSTED`-Fehler auch für Apples Terminal und Calculator;
 `spctl` meldet für Terminal einen internen Code-Signing-Fehler. WWDR G3 ist
 bereits im System-Schlüsselbund. Eine Abfrage des Login-Schlüsselbunds scheitert
-mit OSStatus 206. Daher ist der Build-18-Hardwaretest blockiert, bis macOS seine
-Signaturprüfung wiederherstellt. Backup von Build 17:
+mit OSStatus 206. Ein frischer Signierlauf hat Build 18 in einem separaten
+Verzeichnis erstellt. Die CMS-Signaturen sind kryptografisch gültig, die
+Signer-Zertifikate stehen in den jeweiligen Profilen, und XML-/DER-Entitlements
+sind im signierten Mach-O vorhanden und stimmen mit den erlaubten Werten
+überein. `codesign --verify` meldet trotzdem den systemweiten Trustfehler.
+Daher ist der Build-18-Hardwaretest blockiert, bis macOS seine Trust-Prüfung
+wiederherstellt. Backup von Build 17:
 `../work/app-backups/H200Host-before-v0.4.14-20261217-162733.app`.
 Die Offline-Suite und der DriverKit-Build bestehen.
 
@@ -91,10 +96,13 @@ privaten Schlüssel gehören nicht ins Repository.
   --host-profile /pfad/zum/host.provisionprofile
 ```
 
-Die Ausgabe liegt unter `build/signed/H200Host.app`. Das Skript prüft
-Profilzuordnung und erforderliche Entitlements, signiert verschachtelt und
-verifiziert die Signaturen. Apple prüft die tatsächliche Berechtigung bei
-der Aktivierung. Die Host-App bietet eine manuelle Aktivierung und
+Die Ausgabe liegt unter `build/signed/H200Host.app`. Das Skript schreibt die
+Entitlements als XML-Plist, erzeugt XML- und DER-Slots und prüft die CMS-
+Signatur, das Profilzertifikat sowie die eingebetteten Werte. Diese lokale
+Prüfung trennt kryptografische Integrität von macOS' System-Trustprüfung.
+`codesign --verify` prüft zusätzlich den aktuellen System-Trust, der auf dem
+Testrechner derzeit fehlschlägt. Apple prüft die tatsächliche Berechtigung
+bei der Aktivierung. Die Host-App bietet eine manuelle Aktivierung und
 Deaktivierung. Eine Development-Signatur erlaubt keine allgemeine Verteilung.
 
 ```sh
