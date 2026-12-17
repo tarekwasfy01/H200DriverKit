@@ -285,6 +285,8 @@ private:
         memset(frame, 0, queues_.requestFrameSizeBytes());
         memcpy(frame, request, requestBytes);
         __sync_synchronize();
+        const auto *requestWords = reinterpret_cast<const uint32_t *>(frame);
+        const auto *descriptorWords = reinterpret_cast<const uint32_t *>(&descriptor);
         poster_.post(descriptor);
 
         for (unsigned elapsed = 0; elapsed < 60000; ++elapsed) {
@@ -380,8 +382,13 @@ private:
 
         // The IOC may still DMA into the request or page buffer. Do not free
         // the SMID or its backing memory; require controller reset recovery.
-        os_log(OS_LOG_DEFAULT, "H200 CONFIG: request timeout function=%u smid=%u",
-            expectedFunction, smid);
+        const uint64_t pending = replies_.pendingDescriptor();
+        os_log(OS_LOG_DEFAULT, "H200 CONFIG: timeout fn=%u smid=%u pending=%016llx post=%u free=%u",
+            expectedFunction, smid, static_cast<unsigned long long>(pending),
+            replies_.index(), queues_.freeQueueIndex());
+        os_log(OS_LOG_DEFAULT, "H200 CONFIG: descriptor=%08x:%08x request=%08x:%08x:%08x:%08x",
+            descriptorWords[1], descriptorWords[0], requestWords[0], requestWords[1],
+            requestWords[2], requestWords[3]);
         poisoned_ = true;
         return false;
     }

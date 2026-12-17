@@ -5,30 +5,7 @@ Experimenteller macOS-DriverKit-Treiber für Dell H200 im IT-Modus
 MPI2/SCSI-Kern aus `src/`. Die ältere KEXT-Implementierung bleibt im Repository
 für Vergleiche erhalten.
 
-**Hardwarestatus (2026-12-17):** Build 17 (`0.4.13`) ist auf dem Testsystem
-aktiviert. Der H200 erreicht IOC-Zustand `OPERATIONAL`, aber der erste
-CONFIG-Transport wartet bis zum Timeout auf eine verarbeitete Antwort. Es
-werden keine Laufwerke veröffentlicht. Die Logs zeigen nach 60 Sekunden
-`EVENT_NOTIFICATION transport failed`; ein echter Reply-Ring-Eintrag oder
-CONFIG-Reply wurde bislang nicht bestätigt. Das ist kein nachgewiesener
-Firmware-FAULT. Build 18 (`0.4.14`) ergänzt beim Startfehler Host-Interrupt-
-Status, Reply-Descriptor, Ringindizes, DMA-Adressen und Request-Wörter. Er ist
-gebaut, lokal signiert und in `/Applications/H200Host.app` installiert, aber
-noch nicht aktiviert oder auf Hardware ausgeführt. LaunchServices verweigert
-die Registrierung (`kLSNoExecutableErr`). Das ist ein systemweiter
-macOS-26.7.4-Trustfehler: `codesign --verify` meldet denselben
-`CSSMERR_TP_NOT_TRUSTED`-Fehler auch für Apples Terminal und Calculator;
-`spctl` meldet für Terminal einen internen Code-Signing-Fehler. WWDR G3 ist
-bereits im System-Schlüsselbund. Eine Abfrage des Login-Schlüsselbunds scheitert
-mit OSStatus 206. Ein frischer Signierlauf hat Build 18 in einem separaten
-Verzeichnis erstellt. Die CMS-Signaturen sind kryptografisch gültig, die
-Signer-Zertifikate stehen in den jeweiligen Profilen, und XML-/DER-Entitlements
-sind im signierten Mach-O vorhanden und stimmen mit den erlaubten Werten
-überein. `codesign --verify` meldet trotzdem den systemweiten Trustfehler.
-Daher ist der Build-18-Hardwaretest blockiert, bis macOS seine Trust-Prüfung
-wiederherstellt. Backup von Build 17:
-`../work/app-backups/H200Host-before-v0.4.14-20261217-162733.app`.
-Die Offline-Suite und der DriverKit-Build bestehen.
+**Hardwarestatus (2026-12-17):** Build 18 (`0.4.14`) bleibt aktiviert. Der H200 erreicht IOC-Zustand `OPERATIONAL`, aber sein erster `EVENT_NOTIFICATION`-Request (MPI2 Function 7, SMID 2) läuft nach 60 Sekunden ohne Reply ab; Laufwerke erscheinen nicht. Build 19 (`0.4.15`) erweitert die Timeout-Logs um den wartenden Reply-Descriptor, Ringindizes, Request-Descriptor und Request-Wörter. Es ist lokal gebaut, signiert, geprüft und unter `/Applications/H200Host.app` installiert, aber macOS hat es nicht registriert. Der Aktivierungsrequest endet mit `OSSystemExtensionErrorDomain` Code 4. Das `sysextd`-Log zeigt Build 17 weiterhin als „terminating for upgrade via delegate“ neben Build 18 als aktiv und meldet bei der Aktivierungsentscheidung beide Einträge. Ein Deaktivierungsrequest änderte den Status nicht. Die nächste Hardwareprobe wartet daher auf das Bereinigen dieses alten Extension-Zustands; die zusätzlichen Build-19-Diagnosen liegen noch nicht vor. `codesign --verify` besteht außerhalb der eingeschränkten Sandbox. Keine Laufwerke wurden beschrieben.
 
 **Deactivate** sendet eine Deaktivierungsanfrage an macOS. Für v0.4.9
 akzeptierte macOS die Anfrage, verschob den Abschluss aber auf den nächsten
