@@ -63,6 +63,9 @@ struct H200Driver_IVars {
     std::atomic<bool> reconcileInFlight{false};
     std::atomic<bool> reconcileFailed{false};
     std::atomic<bool> stopping{false};
+    IODispatchQueue *auxiliary = nullptr;
+    IODispatchQueue *interruptQueue = nullptr;
+    bool queuesConfigured = false;
 };
 
 static bool enabledProperty(H200Driver *driver, const char *name) {
@@ -91,6 +94,8 @@ void H200Driver::free() {
     if (ivars) {
         // Stop() must have quiesced the device before freeing its state.
         if (ivars->state) os_log(OS_LOG_DEFAULT, "H200: state retained after incomplete stop");
+        if (ivars->auxiliary) ivars->auxiliary->release();
+        if (ivars->interruptQueue) ivars->interruptQueue->release();
         ivars->~H200Driver_IVars();
         IOFree(ivars, sizeof(H200Driver_IVars));
         ivars = nullptr;
@@ -100,7 +105,33 @@ void H200Driver::free() {
 
 kern_return_t IMPL(H200Driver, Start) {
     const uint64_t startedAt = H200Uptime();
-    os_log(OS_LOG_DEFAULT, "H200 phase=Start enter");
+    os_log(OS_LOG_DEFAULT, "H200 phase=Start enter; registering dispatch queues");
+    if (!ivars) {
+        os_log(OS_LOG_DEFAULT, "H200: Start rejected because ivars are unavailable");
+        return kIOReturnNoMemory;
+    }
+    if (!ivars->queuesConfigured) {
+        IODispatchQueue *auxiliary = nullptr;
+        IODispatchQueue *interruptQueue = nullptr;
+        kern_return_t queueResult = IODispatchQueue::Create("H200Auxiliary", 0, 0, &auxiliary);
+        if (queueResult == kIOReturnSuccess)
+            queueResult = IODispatchQueue::Create("H200Interrupt", 0, 0, &interruptQueue);
+        if (queueResult == kIOReturnSuccess)
+            queueResult = SetDispatchQueue("AuxiliaryQueue", auxiliary);
+        if (queueResult != kIOReturnSuccess) {
+            if (interruptQueue) interruptQueue->release();
+            if (auxiliary) auxiliary->release();
+            os_log(OS_LOG_DEFAULT, "H200: Start queue registration failed 0x%x", queueResult);
+            return queueResult;
+        }
+        ivars->auxiliary = auxiliary;
+        ivars->interruptQueue = interruptQueue;
+        ivars->queuesConfigured = true;
+        os_log(OS_LOG_DEFAULT, "H200: Start dispatch queues registered");
+    } else if (!ivars->auxiliary || !ivars->interruptQueue) {
+        os_log(OS_LOG_DEFAULT, "H200: Start rejected after dispatch queue transfer");
+        return kIOReturnNotReady;
+    }
     const kern_return_t result = Start(provider, SUPERDISPATCH);
     os_log(OS_LOG_DEFAULT, "H200 phase=Start return status=0x%x duration_ms=%llu", result,
         static_cast<unsigned long long>((H200Uptime() - startedAt) / 1000000ULL));
@@ -316,6 +347,15 @@ kern_return_t IMPL(H200Driver, UserInitializeController) {
         ivars->reconcileFailed.store(false);
     }
     state->opened = true;
+    if (!ivars->auxiliary || !ivars->interruptQueue) {
+        os_log(OS_LOG_DEFAULT, "H200: initialize rejected before dispatch queues were registered");
+        destroyState(state, this);
+        return kIOReturnNotReady;
+    }
+    state->auxiliary = ivars->auxiliary;
+    state->interruptQueue = ivars->interruptQueue;
+    ivars->auxiliary = nullptr;
+    ivars->interruptQueue = nullptr;
     // BAR MMIO is inaccessible until PCI memory decoding is enabled. Keep bus
     // mastering disabled until queue DMA has been allocated and IOC_INIT starts.
     uint16_t originalCommand = UINT16_MAX;
@@ -363,17 +403,9 @@ kern_return_t IMPL(H200Driver, UserInitializeController) {
         destroyState(state, this);
         return kIOReturnNotReady;
     }
-    // DriverKit's default queue owns all controller state and is the only
-    // reply-queue consumer. The separate interrupt queue only wakes its timer.
-    kern_return_t ret = IODispatchQueue::Create("H200Auxiliary", 0, 0, &state->auxiliary);
-    if (ret == kIOReturnSuccess) ret = SetDispatchQueue("AuxiliaryQueue", state->auxiliary);
-    if (ret == kIOReturnSuccess) ret = IODispatchQueue::Create("H200Interrupt", 0, 0, &state->interruptQueue);
-    if (ret == kIOReturnSuccess) ret = SetDispatchQueue("InterruptQueue", state->interruptQueue);
-    if (ret != kIOReturnSuccess) {
-        os_log(OS_LOG_DEFAULT, "H200: dispatch queue setup failed 0x%x", ret);
-        destroyState(state, this);
-        return ret;
-    }
+    // Both queues were registered in Start(), before the framework's
+    // synchronous controller initialization callback sequence begins.
+    kern_return_t ret = kIOReturnSuccess;
     if (ret == kIOReturnSuccess)
         ret = pci->ConfigureInterrupts(kIOInterruptTypePCIMessaged, 1, 1);
     if (ret == kIOReturnSuccess)

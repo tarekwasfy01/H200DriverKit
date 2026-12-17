@@ -50,7 +50,7 @@ embed=phase('embed','PBXCopyFilesBuildPhase',[buildfile('bdext',dext,settings={'
             dstPath='$(SYSTEM_EXTENSIONS_FOLDER_PATH)',dstSubfolderSpec=1,name='Embed System Extensions')
 common={'CLANG_CXX_LANGUAGE_STANDARD':'c++17','CLANG_ENABLE_MODULES':'YES',
         'CODE_SIGN_STYLE':'Manual','DEVELOPMENT_TEAM':'9NND3237CS',
-        'CURRENT_PROJECT_VERSION':'21','MARKETING_VERSION':'0.4.17',
+        'CURRENT_PROJECT_VERSION':'23','MARKETING_VERSION':'0.4.19',
         'GENERATE_INFOPLIST_FILE':'YES','SWIFT_VERSION':'5.0'}
 projectcfg=configs('projectcfg',common)
 ds=dict(common,SDKROOT='driverkit',SUPPORTED_PLATFORMS='driverkit',DRIVERKIT_DEPLOYMENT_TARGET='24.0',

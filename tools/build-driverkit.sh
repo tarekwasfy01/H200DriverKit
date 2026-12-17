@@ -54,7 +54,7 @@ def expand(value):
         for k,v in {'PRODUCT_BUNDLE_IDENTIFIER':'com.tarekwasfy.h200.driver',
                     'EXECUTABLE_NAME':'com.tarekwasfy.h200.driver',
                     'PRODUCT_NAME':'com.tarekwasfy.h200.driver',
-                    'CURRENT_PROJECT_VERSION':'21','MARKETING_VERSION':'0.4.17'}.items():
+                    'CURRENT_PROJECT_VERSION':'23','MARKETING_VERSION':'0.4.19'}.items():
             value=value.replace('$('+k+')',v)
         return value
     if isinstance(value,dict): return {k:expand(v) for k,v in value.items()}
@@ -68,8 +68,8 @@ personality['H200Debug']=sys.argv[5]=='1'
 (dext/'Info.plist').write_bytes(plistlib.dumps(info))
 (app/'Contents/Info.plist').write_bytes(plistlib.dumps({
     'CFBundleIdentifier':'com.tarekwasfy.h200','CFBundleExecutable':'H200Host',
-    'CFBundleName':'H200Host','CFBundlePackageType':'APPL','CFBundleVersion':'21',
-    'CFBundleShortVersionString':'0.4.17','LSMinimumSystemVersion':'15.0',
+    'CFBundleName':'H200Host','CFBundlePackageType':'APPL','CFBundleVersion':'23',
+    'CFBundleShortVersionString':'0.4.19','LSMinimumSystemVersion':'15.0',
     'NSPrincipalClass':'NSApplication','NSHighResolutionCapable':True}))
 PY
 plutil -lint "$dext/Info.plist" "$app/Contents/Info.plist"

@@ -25,6 +25,12 @@ wait for SAS discovery or enumerate targets before returning. Discovery and
 CONFIG-page scans run later from the timer on the controller's default serial
 queue.
 
+The IIG-declared `AuxiliaryQueue` is registered from `Start()` before calling
+the superclass, so the queue map exists before the SCSI family begins its
+synchronous initialization callbacks. The separate interrupt queue is passed
+directly to the interrupt dispatch source. Both queues are transferred to the
+controller state during `UserInitializeController()`.
+
 That default queue is the only consumer of reply descriptors and the only
 queue that touches MPI controller state. The interrupt source runs on
 `InterruptQueue`; its handler only schedules the default-queue timer. Target
