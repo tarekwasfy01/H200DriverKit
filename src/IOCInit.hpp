@@ -51,6 +51,13 @@ public:
 
         MPI2_IOC_INIT_REQUEST request{};
         queues_.prepareInit(facts, request);
+        os_log(OS_LOG_DEFAULT,
+            "H200 MPI_INIT: queues req=%08x free=%08x post=%08x reqWords=%u freeDepth=%u postDepth=%u firstFree=%08x",
+            static_cast<uint32_t>(queues_.requestAddress()),
+            static_cast<uint32_t>(queues_.freeAddress()),
+            static_cast<uint32_t>(queues_.postAddress()),
+            queues_.requestFrameSizeWords(), queues_.freeQueueDepth(),
+            queues_.postQueueDepth(), queues_.firstReplyFrameAddress());
         MPIHandshake<Registers> handshake(registers_);
         bool gotSuccessReply = false;
         for (unsigned attempt = 0; attempt < 5; ++attempt) {
@@ -109,9 +116,20 @@ public:
 
         // The IOC resets both indices during IOC_INIT. The free ring is full
         // except for its mandatory empty slot; the post ring starts at zero.
+        // Clear any status latched by the handshake/IOC_INIT transition before
+        // entering the operational request-queue path, as FreeBSD mps does at
+        // the end of its synchronous handshake transactions.
+        registers_.write(MPI2_HOST_INTERRUPT_STATUS_OFFSET, 0);
         registers_.write(MPI2_REPLY_FREE_HOST_INDEX_OFFSET,
                          queues_.freeQueueDepth() - 1);
         registers_.write(MPI2_REPLY_POST_HOST_INDEX_OFFSET, 0);
+        os_log(OS_LOG_DEFAULT,
+            "H200 MPI_INIT: operational queues HIS=%08x free=%u/%u post=%u/%u readback=%u/%u",
+            registers_.read(MPI2_HOST_INTERRUPT_STATUS_OFFSET),
+            queues_.freeQueueDepth() - 1, queues_.freeQueueDepth(), 0,
+            queues_.postQueueDepth(),
+            registers_.read(MPI2_REPLY_FREE_HOST_INDEX_OFFSET),
+            registers_.read(MPI2_REPLY_POST_HOST_INDEX_OFFSET));
         initialized_ = true;
         retainForRecovery_ = false;
         return IOCInitResult::success;

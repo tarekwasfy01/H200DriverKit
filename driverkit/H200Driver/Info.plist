@@ -4,7 +4,7 @@
 <dict>
 	<key>IOKitPersonalities</key>
 	<dict>
-		<key>Dell H200</key>
+		<key>Fusion-MPT MPI2 SAS Controllers</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
 			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
@@ -21,9 +21,7 @@
 			<key>IOUserServerOneProcess</key>
 			<true/>
 			<key>IOPCIPrimaryMatch</key>
-			<string>0x00721000</string>
-			<key>IOPCISecondaryMatch</key>
-			<string>0x1f1c1028</string>
+			<string>0x00701000 0x00721000 0x00741000 0x00761000 0x00771000 0x00641000 0x00651000 0x00801000 0x00811000 0x00821000 0x00831000 0x00841000 0x00851000 0x00861000 0x00871000 0x006E1000</string>
 			<key>H200EnableIOCFacts</key>
 			<false/>
 			<key>H200EnableControllerBringup</key>
@@ -35,13 +33,17 @@
 		</dict>
 	</dict>
 	<key>OSBundleUsageDescription</key>
-	<string>Provides access to storage devices connected to the Dell H200 SAS controller.</string>
+	<string>Provides access to SAS devices connected to supported LSI/Broadcom Fusion-MPT MPI2 controllers.</string>
 	<key>CFBundleIdentifier</key>
 	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleName</key>
 	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundleDisplayName</key>
+	<string>Fusion-MPT SAS Controller</string>
+	<key>CFBundleIconFile</key>
+	<string>H200Host.icns</string>
 	<key>CFBundlePackageType</key>
 	<string>DEXT</string>
 	<key>CFBundleVersion</key>

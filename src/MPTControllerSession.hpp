@@ -11,8 +11,24 @@
 
 enum class MPTSessionResult : uint8_t {
     success, alreadyStarted, notReady, factsFailed, invalidCredits,
-    initFailed, discoveryEnableFailed, discoveryWaitFailed, topologyFailed
+    initFailed, configQueueFailed, discoveryEnableFailed, discoveryWaitFailed, topologyFailed
 };
+
+inline const char *MPTSessionResultName(MPTSessionResult result) {
+    switch (result) {
+        case MPTSessionResult::success: return "success";
+        case MPTSessionResult::alreadyStarted: return "alreadyStarted";
+        case MPTSessionResult::notReady: return "notReady";
+        case MPTSessionResult::factsFailed: return "factsFailed";
+        case MPTSessionResult::invalidCredits: return "invalidCredits";
+        case MPTSessionResult::initFailed: return "initFailed";
+        case MPTSessionResult::configQueueFailed: return "configQueueFailed";
+        case MPTSessionResult::discoveryEnableFailed: return "discoveryEnableFailed";
+        case MPTSessionResult::discoveryWaitFailed: return "discoveryWaitFailed";
+        case MPTSessionResult::topologyFailed: return "topologyFailed";
+    }
+    return "unknown";
+}
 
 // Serialized controller lifecycle shared by platform adapters. The caller owns
 // the register and DMA adapters, stops new I/O before stopAfterQuiesce(), and
@@ -54,6 +70,19 @@ public:
             static_cast<unsigned long long>((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - factsStartedAt) / 1000000ULL));
         if (factsResult != FactsResult::success)
             return MPTSessionResult::factsFailed;
+        os_log(OS_LOG_DEFAULT,
+            "H200 IOCFacts: fw=%08x requestCredit=%u highCredit=%u requestWords=%u replyWords=%u maxPostDepth=%u maxMSIx=%u capabilities=%08x ports=%u targets=%u expanders=%u",
+            facts_.FWVersion.Word,
+            OSSwapLittleToHostInt16(facts_.RequestCredit),
+            OSSwapLittleToHostInt16(facts_.HighPriorityCredit),
+            OSSwapLittleToHostInt16(facts_.IOCRequestFrameSize),
+            facts_.ReplyFrameSize,
+            OSSwapLittleToHostInt16(facts_.MaxReplyDescriptorPostQueueDepth),
+            facts_.MaxMSIxVectors,
+            OSSwapLittleToHostInt32(facts_.IOCCapabilities),
+            facts_.NumberOfPorts,
+            OSSwapLittleToHostInt16(facts_.MaxTargets),
+            OSSwapLittleToHostInt16(facts_.MaxSasExpanders));
         MPTRequestSlotLayout layout{};
         if (!Queues::requestLayout(facts_, layout) ||
             !slots_.initialize(layout.normalTaskCount, layout.firstNormalSMID))
@@ -69,6 +98,9 @@ public:
             static_cast<unsigned long long>((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - initStartedAt) / 1000000ULL));
         iocMayOwnDMA_ = initializer_.initialized() || initializer_.retainsDmaForRecovery();
         if (init != IOCInitResult::success) return MPTSessionResult::initFailed;
+        os_log(OS_LOG_DEFAULT, "H200 phase=CONFIG_QUEUE_PROBE start");
+        if (!config_.probeIOCConfigQueue())
+            return MPTSessionResult::configQueueFailed;
         if (!config_.enableSASDiscovery())
             return MPTSessionResult::discoveryEnableFailed;
         if (!deferDiscovery) {

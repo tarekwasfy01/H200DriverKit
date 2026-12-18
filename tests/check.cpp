@@ -19,6 +19,8 @@
 #include "SASDeviceDiscovery.hpp"
 #include "SASDeviceTargetMap.hpp"
 #include "MPTWriteAuthorization.hpp"
+#include "MPTDeviceProfiles.hpp"
+#include "MPTScsiSGE.hpp"
 
 // The fake emits one reply halfword per acknowledgement, as the IOC does.
 struct FakeIOC {
@@ -108,6 +110,7 @@ struct FakeSASPages {
 struct FakeResetRegisters {
     uint32_t status = 0;
     uint32_t state = MPI2_IOC_STATE_READY;
+    uint32_t stateAfterReset = MPI2_IOC_STATE_READY;
     bool unavailable = false;
     uint32_t resetWrite = 0;
     unsigned sleeps = 0;
@@ -121,6 +124,39 @@ struct FakeResetRegisters {
     void write(uint32_t offset, uint32_t value) {
         assert(offset == MPI2_DOORBELL_OFFSET);
         resetWrite = value;
+        state = stateAfterReset;
+    }
+    void pauseOneMillisecond() { ++sleeps; }
+};
+
+struct FakeDiagnosticRegisters {
+    uint32_t doorbell = MPI2_IOC_STATE_FAULT | 0x0501;
+    uint32_t diagnostic = 0;
+    unsigned sleeps = 0, sequences = 0, position = 0, resets = 0;
+    bool unlock = true, recover = true;
+    uint32_t read(uint32_t offset) const {
+        if (offset == MPI2_DOORBELL_OFFSET) return doorbell;
+        if (offset == MPI2_HOST_DIAGNOSTIC_OFFSET) return diagnostic;
+        assert(false); return UINT32_MAX;
+    }
+    void write(uint32_t offset, uint32_t value) {
+        if (offset == MPI2_HOST_INTERRUPT_STATUS_OFFSET) { assert(value == 0); return; }
+        if (offset == MPI2_WRITE_SEQUENCE_OFFSET) {
+            static constexpr uint8_t expected[] = {0, 15, 4, 11, 2, 7, 13};
+            if (position == 7) { assert(value == 0); position = 0; return; }
+            assert(value == expected[position]);
+            ++position;
+            if (position == 7) {
+                ++sequences;
+                if (unlock) diagnostic |= MPI2_DIAG_DIAG_WRITE_ENABLE;
+                else position = 0;
+            }
+            return;
+        }
+        assert(offset == MPI2_HOST_DIAGNOSTIC_OFFSET && (value & MPI2_DIAG_RESET_ADAPTER));
+        ++resets;
+        if (recover) { diagnostic &= ~MPI2_DIAG_RESET_ADAPTER; doorbell = MPI2_IOC_STATE_READY; }
+        else diagnostic = value;
     }
     void pauseOneMillisecond() { ++sleeps; }
 };
@@ -153,6 +189,9 @@ static SASDeviceRecord sasRecord(uint16_t handle, uint64_t address) {
 }
 
 struct FakeReplyRing {
+    unsigned replyFrameSizeBytes() const { return 128; }
+    bool syncForCPU(const void *, size_t) const { return true; }
+    bool syncForDevice(const void *, size_t) const { return true; }
     uint64_t entries[4] = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
     unsigned postQueueDepth() const { return 4; }
     MPI2_REPLY_DESCRIPTORS_UNION *replyPostQueue() {
@@ -169,6 +208,63 @@ struct FakeReplyRing {
 };
 
 int main() {
+    {
+        FakeDiagnosticRegisters ok;
+        assert(MPIDiagnosticResetFaultToReady(ok, 2, 3) == IOCDiagnosticResetResult::success);
+        assert(ok.resets == 1 && ok.sleeps == 356 && ok.position == 0);
+        FakeDiagnosticRegisters locked;
+        locked.unlock = false;
+        assert(MPIDiagnosticResetFaultToReady(locked, 2, 3) == IOCDiagnosticResetResult::unlockTimeout);
+        assert(locked.resets == 0 && locked.sleeps == 200);
+        FakeDiagnosticRegisters stuck;
+        stuck.recover = false;
+        assert(MPIDiagnosticResetFaultToReady(stuck, 2, 3) == IOCDiagnosticResetResult::resetTimeout);
+        assert(stuck.resets == 1);
+        FakeDiagnosticRegisters peer;
+        peer.doorbell |= MPI2_WHOINIT_PCI_PEER << MPI2_DOORBELL_WHO_INIT_SHIFT;
+        assert(MPIDiagnosticResetFaultToReady(peer, 2, 3) == IOCDiagnosticResetResult::unsafeState);
+        assert(peer.sequences == 0 && peer.resets == 0);
+    }
+    {
+        MPTScsiDmaSegment segments[kMPT2MaximumSGLSegments]{};
+        uint32_t count = 99;
+        assert(MPTSplitContiguousSCSIDMA(0x100000, 1, segments,
+            kMPT2MaximumSGLSegments, count));
+        assert(count == 1 && segments[0].fIOVMAddr == 0x100000 &&
+               segments[0].fLength == 1);
+        assert(MPTSplitContiguousSCSIDMA(0x200000,
+            kMPT2MaximumSGLSegmentBytes + 1, segments,
+            kMPT2MaximumSGLSegments, count));
+        assert(count == 2 && segments[0].fLength == 65536 &&
+               segments[1].fIOVMAddr == 0x210000 && segments[1].fLength == 1);
+        assert(MPTSplitContiguousSCSIDMA(0x300000,
+            kMPT2MaximumSCSITransferBytes, segments,
+            kMPT2MaximumSGLSegments, count));
+        assert(count == kMPT2MaximumSGLSegments &&
+               segments[count - 1].fIOVMAddr == 0x370000 &&
+               segments[count - 1].fLength == kMPT2MaximumSGLSegmentBytes);
+        assert(!MPTSplitContiguousSCSIDMA(0x400000,
+            kMPT2MaximumSCSITransferBytes + 1, segments,
+            kMPT2MaximumSGLSegments, count) && count == 0);
+        assert(!MPTSplitContiguousSCSIDMA(0, 1, segments,
+            kMPT2MaximumSGLSegments, count) && count == 0);
+        assert(!MPTSplitContiguousSCSIDMA(UINT64_MAX - 4, 8, segments,
+            kMPT2MaximumSGLSegments, count) && count == 0);
+        assert(!MPTSplitContiguousSCSIDMA(0x500000,
+            kMPT2MaximumSCSITransferBytes, segments,
+            kMPT2MaximumSGLSegments - 1, count) && count == 0);
+    }
+    for (size_t i = 0; i < kMPT2ControllerProfileCount; ++i) {
+        const auto &profile = kMPT2ControllerProfiles[i];
+        const uint32_t identity = (static_cast<uint32_t>(profile.deviceID) << 16) |
+                                  profile.vendorID;
+        assert(MPT2ProfileForPCIIdentity(identity) == &profile);
+    }
+    assert(MPT2ProfileForPCIIdentity(0x00721000)->family == MPT2ControllerFamily::sas2008);
+    assert(MPT2ProfileForPCIIdentity(0x00971000) == nullptr); // SAS3008 uses MPR/MPI 2.5.
+    assert(MPT2ProfileForPCIIdentity(0x007e1000) == nullptr); // SSS6200 is not a SAS HBA.
+    assert(MPT2ProfileForPCIIdentity(0x00721001) == nullptr); // Reject non-LSI vendors.
+
     {
         alignas(16) uint8_t first[64]{};
         alignas(16) uint8_t second[64]{};
@@ -489,12 +585,25 @@ int main() {
            IOCResetResult::handshakeTimeout);
     assert(resetAckTimeout.sleeps == 3);
     FakeResetRegisters resetReadyTimeout;
-    resetReadyTimeout.state = MPI2_IOC_STATE_OPERATIONAL;
+    resetReadyTimeout.stateAfterReset = MPI2_IOC_STATE_OPERATIONAL;
     assert(MPIMessageUnitResetToReady(resetReadyTimeout, 3, 2) ==
            IOCResetResult::readyTimeout);
     FakeResetRegisters resetFault;
-    resetFault.state = MPI2_IOC_STATE_FAULT;
+    resetFault.stateAfterReset = MPI2_IOC_STATE_FAULT;
     assert(MPIMessageUnitResetToReady(resetFault, 3, 2) == IOCResetResult::fault);
+    FakeResetRegisters recoveredFault;
+    recoveredFault.state = MPI2_IOC_STATE_FAULT | 0x0501;
+    uint16_t observedFaultCode = 0;
+    assert(MPIRecoverFaultedIOCToReady(recoveredFault, &observedFaultCode, 3, 3) ==
+           IOCFaultRecoveryResult::recovered);
+    assert(observedFaultCode == 0x0501 &&
+           (recoveredFault.state & MPI2_IOC_STATE_MASK) == MPI2_IOC_STATE_READY);
+    assert(MPIRecoverFaultedIOCToReady(resetOK) == IOCFaultRecoveryResult::notFaulted);
+    FakeResetRegisters peerOwnedFault;
+    peerOwnedFault.state = MPI2_IOC_STATE_FAULT | (MPI2_WHOINIT_PCI_PEER <<
+        MPI2_DOORBELL_WHO_INIT_SHIFT) | 0x0501;
+    assert(MPIRecoverFaultedIOCToReady(peerOwnedFault) == IOCFaultRecoveryResult::peerOwned);
+    assert(peerOwnedFault.resetWrite == 0);
 
     MPI2_SCSI_TASK_MANAGE_REQUEST tmRequest{};
     assert(MPTTaskManagement::build(tmRequest, 0x123,
@@ -612,7 +721,18 @@ int main() {
     const uint8_t otherServiceAction16[16] = {0x9E, 0x11};
     const uint8_t vendorCommand[6] = {0xC0};
     assert(MPTReadOnlyCDBAllowed(read10, sizeof(read10)));
+    assert(MPTReadOnlyTransferAllowed(read10, sizeof(read10), 2, 4096));
+    assert(!MPTReadOnlyTransferAllowed(read10, sizeof(read10), 1, 4096));
+    assert(!MPTReadOnlyTransferAllowed(read10, sizeof(read10), 0, 4096));
+    const uint8_t testUnitReady[6] = {};
+    assert(MPTReadOnlyTransferAllowed(testUnitReady, sizeof(testUnitReady), 0, 0));
+    assert(!MPTReadOnlyTransferAllowed(testUnitReady, sizeof(testUnitReady), 2, 512));
     assert(MPTReadOnlyCDBAllowed(readCapacity16, sizeof(readCapacity16)));
+    const uint8_t modeSelect6[6] = {0x15};
+    assert(MPTReadOnlyWriteCDB(modeSelect6, sizeof(modeSelect6)));
+    assert(MPTReadOnlyWriteCDB(write10, sizeof(write10)));
+    assert(MPTReadOnlyWriteCDB(unmap, sizeof(unmap)));
+    assert(!MPTReadOnlyWriteCDB(read10, sizeof(read10)));
     assert(MPTReadOnlyPolicyAllowsTargetCDB(write10, sizeof(write10), 1, 1));
     assert(!MPTReadOnlyPolicyAllowsTargetCDB(write10, sizeof(write10), 2, 1));
     assert(!MPTReadOnlyPolicyAllowsTargetCDB(write10, sizeof(write10), 0, 0));

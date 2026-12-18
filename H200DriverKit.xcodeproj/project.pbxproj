@@ -29,6 +29,12 @@
 			"path" = "driverkit/Host/main.swift";
 			"sourceTree" = "<group>";
 		};
+		"B29BF7B7C521FD1819435D45" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "image.icns";
+			"path" = "driverkit/Host/Assets/H200Host.icns";
+			"sourceTree" = "<group>";
+		};
 		"0A392F6BB9699338C0A8309C" = {
 			"isa" = "PBXFileReference";
 			"explicitFileType" = "wrapper.driver-extension";
@@ -91,6 +97,18 @@
 			);
 			"runOnlyForDeploymentPostprocessing" = 0;
 		};
+		"D3289F44BD7BB493DD1F6A4B" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "B29BF7B7C521FD1819435D45";
+		};
+		"82F7D43F0AE0DC12A2DF4B3A" = {
+			"isa" = "PBXResourcesBuildPhase";
+			"buildActionMask" = 2147483647;
+			"files" = (
+				"D3289F44BD7BB493DD1F6A4B",
+			);
+			"runOnlyForDeploymentPostprocessing" = 0;
+		};
 		"9045D990A8A530E924B0300D" = {
 			"isa" = "PBXBuildFile";
 			"fileRef" = "0A392F6BB9699338C0A8309C";
@@ -119,8 +137,8 @@
 				"CLANG_ENABLE_MODULES" = "YES";
 				"CODE_SIGN_STYLE" = "Manual";
 				"DEVELOPMENT_TEAM" = "9NND3237CS";
-				"CURRENT_PROJECT_VERSION" = "23";
-				"MARKETING_VERSION" = "0.4.19";
+				"CURRENT_PROJECT_VERSION" = "28";
+				"MARKETING_VERSION" = "0.4.24";
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"SWIFT_VERSION" = "5.0";
 			};
@@ -133,8 +151,8 @@
 				"CLANG_ENABLE_MODULES" = "YES";
 				"CODE_SIGN_STYLE" = "Manual";
 				"DEVELOPMENT_TEAM" = "9NND3237CS";
-				"CURRENT_PROJECT_VERSION" = "23";
-				"MARKETING_VERSION" = "0.4.19";
+				"CURRENT_PROJECT_VERSION" = "28";
+				"MARKETING_VERSION" = "0.4.24";
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"SWIFT_VERSION" = "5.0";
 			};
@@ -156,8 +174,8 @@
 				"CLANG_ENABLE_MODULES" = "YES";
 				"CODE_SIGN_STYLE" = "Manual";
 				"DEVELOPMENT_TEAM" = "9NND3237CS";
-				"CURRENT_PROJECT_VERSION" = "23";
-				"MARKETING_VERSION" = "0.4.19";
+				"CURRENT_PROJECT_VERSION" = "28";
+				"MARKETING_VERSION" = "0.4.24";
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"SWIFT_VERSION" = "5.0";
 				"SDKROOT" = "driverkit";
@@ -182,8 +200,8 @@
 				"CLANG_ENABLE_MODULES" = "YES";
 				"CODE_SIGN_STYLE" = "Manual";
 				"DEVELOPMENT_TEAM" = "9NND3237CS";
-				"CURRENT_PROJECT_VERSION" = "23";
-				"MARKETING_VERSION" = "0.4.19";
+				"CURRENT_PROJECT_VERSION" = "28";
+				"MARKETING_VERSION" = "0.4.24";
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"SWIFT_VERSION" = "5.0";
 				"SDKROOT" = "driverkit";
@@ -233,8 +251,8 @@
 				"CLANG_ENABLE_MODULES" = "YES";
 				"CODE_SIGN_STYLE" = "Manual";
 				"DEVELOPMENT_TEAM" = "9NND3237CS";
-				"CURRENT_PROJECT_VERSION" = "23";
-				"MARKETING_VERSION" = "0.4.19";
+				"CURRENT_PROJECT_VERSION" = "28";
+				"MARKETING_VERSION" = "0.4.24";
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"SWIFT_VERSION" = "5.0";
 				"SDKROOT" = "macosx";
@@ -245,6 +263,7 @@
 				"CODE_SIGN_ENTITLEMENTS" = "driverkit/Host.entitlements";
 				"INFOPLIST_KEY_LSApplicationCategoryType" = "public.app-category.utilities";
 				"INFOPLIST_KEY_CFBundleDisplayName" = "H200Host";
+				"INFOPLIST_KEY_CFBundleIconFile" = "H200Host.icns";
 			};
 			"name" = "Debug";
 		};
@@ -255,8 +274,8 @@
 				"CLANG_ENABLE_MODULES" = "YES";
 				"CODE_SIGN_STYLE" = "Manual";
 				"DEVELOPMENT_TEAM" = "9NND3237CS";
-				"CURRENT_PROJECT_VERSION" = "23";
-				"MARKETING_VERSION" = "0.4.19";
+				"CURRENT_PROJECT_VERSION" = "28";
+				"MARKETING_VERSION" = "0.4.24";
 				"GENERATE_INFOPLIST_FILE" = "YES";
 				"SWIFT_VERSION" = "5.0";
 				"SDKROOT" = "macosx";
@@ -267,6 +286,7 @@
 				"CODE_SIGN_ENTITLEMENTS" = "driverkit/Host.entitlements";
 				"INFOPLIST_KEY_LSApplicationCategoryType" = "public.app-category.utilities";
 				"INFOPLIST_KEY_CFBundleDisplayName" = "H200Host";
+				"INFOPLIST_KEY_CFBundleIconFile" = "H200Host.icns";
 			};
 			"name" = "Release";
 		};
@@ -297,6 +317,7 @@
 			"buildPhases" = (
 				"512A67A79E198F6B8615197F",
 				"19A9D10ED8C3C6961BF8CF69",
+				"82F7D43F0AE0DC12A2DF4B3A",
 				"8A1EED22144C3F04485A69EE",
 			);
 			"buildRules" = (
@@ -325,6 +346,7 @@
 				"A5B50343C8EDED95C0A971FF",
 				"EC59836F769F480E668475AD",
 				"A33603BF79F74B056172D43B",
+				"B29BF7B7C521FD1819435D45",
 				"0A3E27B8CA818264D75C8D81",
 			);
 			"sourceTree" = "<group>";

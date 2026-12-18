@@ -6,6 +6,40 @@
 #include "vendor/mpi2/mpi2_type.h"
 #include "vendor/mpi2/mpi2.h"
 
+// Conservative first-hardware-test limits. A DriverKit SCSI task arrives as
+// one contiguous DMA range; split it into smaller MPI SGEs to avoid relying on
+// large single-command DMA behavior across different IOC firmware revisions.
+static constexpr uint64_t kMPT2MaximumSCSITransferBytes = 512ULL * 1024ULL;
+static constexpr uint64_t kMPT2MaximumSGLSegmentBytes = 64ULL * 1024ULL;
+static constexpr uint32_t kMPT2MaximumSGLSegments = static_cast<uint32_t>(
+    (kMPT2MaximumSCSITransferBytes + kMPT2MaximumSGLSegmentBytes - 1) /
+    kMPT2MaximumSGLSegmentBytes);
+
+struct MPTScsiDmaSegment {
+    uint64_t fIOVMAddr = 0;
+    uint64_t fLength = 0;
+};
+
+inline bool MPTSplitContiguousSCSIDMA(uint64_t address, uint64_t length,
+                                      MPTScsiDmaSegment *segments,
+                                      uint32_t capacity, uint32_t &count) {
+    count = 0;
+    if (!length) return true;
+    if (!address || !segments || length > kMPT2MaximumSCSITransferBytes ||
+        address > UINT64_MAX - length) return false;
+    const uint64_t needed = (length + kMPT2MaximumSGLSegmentBytes - 1) /
+                            kMPT2MaximumSGLSegmentBytes;
+    if (needed > capacity || needed > kMPT2MaximumSGLSegments) return false;
+    uint64_t offset = 0;
+    while (offset < length) {
+        const uint64_t chunk = length - offset < kMPT2MaximumSGLSegmentBytes
+            ? length - offset : kMPT2MaximumSGLSegmentBytes;
+        segments[count++] = {address + offset, chunk};
+        offset += chunk;
+    }
+    return true;
+}
+
 class MPTScsiSGE {
 public:
     template <typename Segment>

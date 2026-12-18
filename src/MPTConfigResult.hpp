@@ -25,3 +25,11 @@ inline bool MPTIsSASDeviceEnumerationEnd(uint16_t status, uint8_t pageType,
         (address & MPI2_SAS_DEVICE_PGAD_FORM_MASK) ==
             MPI2_SAS_DEVICE_PGAD_FORM_GET_NEXT_HANDLE;
 }
+
+// MPI2 replies may include the page attribute in the high nibble of PageType
+// (for example 0x21 is persistent IOC page type 1). Compare the type nibble,
+// not the complete byte.
+inline bool MPTConfigPageTypeMatches(uint8_t replyPageType, uint8_t expectedType) {
+    return (replyPageType & MPI2_CONFIG_PAGETYPE_MASK) ==
+           (expectedType & MPI2_CONFIG_PAGETYPE_MASK);
+}

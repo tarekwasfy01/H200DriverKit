@@ -64,6 +64,8 @@ public:
         memset(frame, 0, queues_.requestFrameSizeBytes());
         memcpy(frame, &request, sizeof(request));
         __sync_synchronize();
+        if (!queues_.syncForDevice(frame, queues_.requestFrameSizeBytes()))
+            return MPTSubmitResult::invalidRequest;
         poster_.post(descriptor);
         return MPTSubmitResult::success;
     }

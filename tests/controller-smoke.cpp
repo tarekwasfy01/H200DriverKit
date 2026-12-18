@@ -95,6 +95,8 @@ class SimulatedController {
     std::array<uint8_t, 4096> data_{};
     bool dropNext_ = false, failScsi_ = false, failAck_ = false, malformedEvent_ = false;
     bool holdNextScsi_ = false, rejectNextTM_ = false;
+    bool holdPortEnable_ = false;
+    uint16_t heldPortEnableSMID_ = 0;
     bool rejectInit_ = false, corruptInit_ = false, replaceSecond_ = false;
     unsigned configFault_ = 0;
     uint16_t heldSMID_ = 0;
@@ -166,14 +168,29 @@ class SimulatedController {
     }
     void config(uint16_t smid) {
         auto *request = reinterpret_cast<MPI2_CONFIG_REQUEST *>(queues_->requestFrame(smid));
-        assert(request && request->ExtPageType == MPI2_CONFIG_EXTPAGETYPE_SAS_DEVICE);
+        assert(request);
         MPI2_CONFIG_REPLY reply{};
         reply.MsgLength = sizeof(reply) / 4;
         reply.Function = MPI2_FUNCTION_CONFIG;
         reply.Action = request->Action;
+        if (request->Header.PageType == MPI2_CONFIG_PAGETYPE_IOC) {
+            assert(request->Action == MPI2_CONFIG_ACTION_PAGE_HEADER &&
+                   request->Header.PageNumber == 8 &&
+                   request->Header.PageVersion == MPI2_IOCPAGE8_PAGEVERSION);
+            // Hardware may return the page attribute in the high nibble.
+            reply.Header.PageType = MPI2_CONFIG_PAGEATTR_PERSISTENT |
+                                    MPI2_CONFIG_PAGETYPE_IOC;
+            reply.Header.PageNumber = 8;
+            reply.Header.PageVersion = MPI2_IOCPAGE8_PAGEVERSION;
+            addressReply(smid, reply);
+            return;
+        }
+        assert(request->ExtPageType == MPI2_CONFIG_EXTPAGETYPE_SAS_DEVICE);
         reply.ExtPageType = request->ExtPageType;
         reply.ExtPageLength = (sizeof(MPI2_CONFIG_PAGE_SAS_DEV_0) + 3) / 4;
         reply.Header.PageVersion = MPI2_SASDEVICE0_PAGEVERSION;
+        reply.Header.PageType = MPI2_CONFIG_PAGEATTR_PERSISTENT |
+                                MPI2_CONFIG_PAGETYPE_EXTENDED;
         if (request->Action == MPI2_CONFIG_ACTION_PAGE_HEADER) {
             assert(request->PageAddress == 0);
         } else {
@@ -238,9 +255,27 @@ class SimulatedController {
             reply.Function = function;
             addressReply(smid, reply);
         } else if (function == MPI2_FUNCTION_PORT_ENABLE) {
-            MPI2_PORT_ENABLE_REPLY reply{};
+            if (holdPortEnable_) {
+                assert(!heldPortEnableSMID_);
+                heldPortEnableSMID_ = smid;
+                holdPortEnable_ = false;
+                return;
+            }
+            completePortEnable(smid);
+        } else if (function == MPI2_FUNCTION_EVENT_ACK) {
+            auto *request = reinterpret_cast<MPI2_EVENT_ACK_REQUEST *>(queues_->requestFrame(smid));
+            assert(request->Event == MPI2_EVENT_SAS_DISCOVERY && request->EventContext == 42);
+            MPI2_EVENT_ACK_REPLY reply{};
             reply.MsgLength = sizeof(reply) / 4;
             reply.Function = function;
+            if (failAck_) { reply.IOCStatus = 1; failAck_ = false; }
+            addressReply(smid, reply);
+        } else assert(false);
+    }
+    void completePortEnable(uint16_t smid) {
+            MPI2_PORT_ENABLE_REPLY reply{};
+            reply.MsgLength = sizeof(reply) / 4;
+            reply.Function = MPI2_FUNCTION_PORT_ENABLE;
             addressReply(smid, reply);
             // Firmware announces discovery completion and requests an ACK.
             struct Event {
@@ -257,15 +292,6 @@ class SimulatedController {
             header->AckRequired = MPI2_EVENT_NOTIFICATION_ACK_REQUIRED;
             event.data.ReasonCode = MPI2_EVENT_SAS_DISC_RC_COMPLETED;
             addressReply(0, event);
-        } else if (function == MPI2_FUNCTION_EVENT_ACK) {
-            auto *request = reinterpret_cast<MPI2_EVENT_ACK_REQUEST *>(queues_->requestFrame(smid));
-            assert(request->Event == MPI2_EVENT_SAS_DISCOVERY && request->EventContext == 42);
-            MPI2_EVENT_ACK_REPLY reply{};
-            reply.MsgLength = sizeof(reply) / 4;
-            reply.Function = function;
-            if (failAck_) { reply.IOCStatus = 1; failAck_ = false; }
-            addressReply(smid, reply);
-        } else assert(false);
     }
     void scsi(uint16_t smid) {
         auto *request = queues_->requestFrame(smid);
@@ -329,6 +355,14 @@ class SimulatedController {
 public:
     SimulatedController(Dma &dma, MPTQueues<Dma> &queues) : dma_(dma), queues_(&queues) {}
     void bindQueues(MPTQueues<Dma> &queues) { queues_ = &queues; }
+    void holdNextPortEnable() { holdPortEnable_ = true; }
+    bool portEnableHeld() const { return heldPortEnableSMID_ != 0; }
+    void releasePortEnable() {
+        assert(heldPortEnableSMID_);
+        const uint16_t smid = heldPortEnableSMID_;
+        heldPortEnableSMID_ = 0;
+        completePortEnable(smid);
+    }
     void replaceSecondDevice() { replaceSecond_ = true; }
     void emitDiscoveryEvent() {
         struct Event {
@@ -358,6 +392,9 @@ public:
     uint64_t dataAddress() const { return dataBus; }
     uint32_t read(uint32_t offset) const {
         if (offset == MPI2_HOST_INTERRUPT_STATUS_OFFSET) return status_;
+        if (offset == MPI2_HOST_INTERRUPT_MASK_OFFSET ||
+            offset == MPI2_REPLY_POST_HOST_INDEX_OFFSET ||
+            offset == MPI2_REPLY_FREE_HOST_INDEX_OFFSET) return 0;
         assert(offset == MPI2_DOORBELL_OFFSET);
         if (phase_ == Phase::output) return state_ | MPI2_DOORBELL_USED | output_[outIndex_];
         return state_ | (phase_ == Phase::input ? MPI2_DOORBELL_USED : 0);
@@ -418,6 +455,11 @@ struct Segment { uint64_t fIOVMAddr; uint64_t fLength; };
 class SeparateSimDma : public SimDma {
 public:
     static constexpr bool kSeparateRegions = true;
+    bool sync(const void *, size_t, bool) const { return true; }
+    bool validateQueueMapping(const MPTDmaRegion &region) {
+        return !rejectQueueMapping && resolve(region.deviceAddress, region.length) == region.cpuAddress;
+    }
+    bool rejectQueueMapping = false;
 };
 
 int main() {
@@ -430,6 +472,10 @@ int main() {
         facts.IOCRequestFrameSize = 32;
         facts.ReplyFrameSize = 32;
         facts.MaxReplyDescriptorPostQueueDepth = 65520;
+        dma.rejectQueueMapping = true;
+        assert(queues.allocate(facts) == -6);
+        assert(!queues.requestFrame(1) && !queues.replyPostQueue());
+        dma.rejectQueueMapping = false;
         assert(queues.allocate(facts) == 0);
         MPI2_IOC_INIT_REQUEST init{};
         queues.prepareInit(facts, init);
@@ -479,6 +525,25 @@ int main() {
         assert(dma.busAddress(replyRing.cpuAddress) == replyRing.deviceAddress);
         assert(dma.resolve(requestRing.deviceAddress, requestRing.length) == requestRing.cpuAddress);
         assert(dma.resolve(replyRing.deviceAddress, replyRing.length) == replyRing.cpuAddress);
+    }
+    {
+        SimDma dma;
+        MPTQueues<SimDma> initialQueues(dma);
+        SimIOC ioc(dma, initialQueues);
+        MPTControllerSession<SimIOC, SimDma> session(ioc, dma);
+        ioc.bindQueues(session.queues());
+        ioc.holdNextPortEnable();
+        // DriverKit's InitializeController must return before the asynchronous
+        // firmware PortEnable completion can arrive on the timer queue.
+        assert(session.start(false, true) == MPTSessionResult::success);
+        assert(session.running() && ioc.portEnableHeld());
+        assert(!session.discoveryCompleteAndAcksDrained());
+        ioc.releasePortEnable();
+        assert(session.config().waitForDiscovery(10));
+        assert(session.refreshTopologyAfterDrain());
+        assert(session.targets()[1].eligibleSCSITarget());
+        assert(session.stopAfterQuiesce());
+        puts("PASS deferred startup returns before delayed PORT_ENABLE and completes discovery later");
     }
     {
         SimDma dma;

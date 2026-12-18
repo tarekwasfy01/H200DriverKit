@@ -22,6 +22,9 @@ static uint32_t nextRandom() {
 }
 
 struct FuzzRing {
+    unsigned replyFrameSizeBytes() const { return sizeof(frame); }
+    bool syncForCPU(const void *, size_t) const { return true; }
+    bool syncForDevice(const void *, size_t) const { return true; }
     alignas(16) uint64_t ring[16]{};
     alignas(16) uint8_t frame[128]{};
     MPI2_REPLY_DESCRIPTORS_UNION *replyPostQueue() {

@@ -10,11 +10,11 @@
 #include "MPTReadOnlyPolicy.hpp"
 
 using H200DriverKitSession = MPTControllerSession<DriverKitPciRegisters, DriverKitDmaBuffer>;
+static constexpr uint64_t kH200DiagnosticTransferBytes = 4096;
 
 // All calls must run on one serial DriverKit dispatch queue. The framework owns
 // the DMA segment in fBufferIOVMAddr until the completion action is invoked.
 class DriverKitScsiTasks {
-    struct Segment { uint64_t fIOVMAddr; uint64_t fLength; };
     struct Task {
         OSAction *action = nullptr;
         uint64_t identifier = 0;
@@ -23,6 +23,7 @@ class DriverKitScsiTasks {
         SCSITargetIdentifier target = 0;
         uint64_t tag = 0;
         uint64_t deadline = 0;
+        uint8_t opcode = 0;
         uint8_t lun[8]{};
     };
 public:
@@ -33,31 +34,41 @@ public:
     bool submit(const SCSIUserParallelTask &request, OSAction *action) {
         if (!session_.running() || !action || request.version != kScsiUserParallelTaskCurrentVersion1 ||
             request.fTargetID == 0 || request.fTargetID >= 128 ||
-            request.fRequestedTransferCount > MPI2_SGE_LENGTH_MASK ||
+            request.fRequestedTransferCount > kH200DiagnosticTransferBytes ||
+            session_.slots().activeCount() != 0 ||
             (request.fRequestedTransferCount && !request.fBufferIOVMAddr)) return false;
         const auto &target = session_.targets()[request.fTargetID];
         // Initial hardware builds are strictly read-only. The target property
         // never widens the CDB policy; unknown/vendor commands fail closed.
-        if (!target.eligibleSCSITarget() || request.fTransferDirection == 1 ||
-            !MPTReadOnlyCDBAllowed(request.fCommandDescriptorBlock, request.fCommandSize))
+        if (!target.eligibleSCSITarget() ||
+            !MPTReadOnlyTransferAllowed(request.fCommandDescriptorBlock, request.fCommandSize,
+                request.fTransferDirection, request.fRequestedTransferCount))
             return false;
+        MPTScsiDmaSegment segments[kMPT2MaximumSGLSegments]{};
+        uint32_t segmentCount = 0;
+        if (!MPTSplitContiguousSCSIDMA(request.fBufferIOVMAddr,
+                request.fRequestedTransferCount, segments,
+                kMPT2MaximumSGLSegments, segmentCount)) return false;
         uint16_t smid = 0;
         // Reserve a stable table entry before acquiring the SMID.
         Task *task = nullptr;
         for (auto &entry : tasks_) if (!entry.action) { task = &entry; break; }
         if (!task || !session_.slots().acquire(task, smid)) return false;
         auto &queues = session_.queues();
-        Segment segment{request.fBufferIOVMAddr, request.fRequestedTransferCount};
         MPI2_SCSI_IO_REQUEST frame{};
         auto built = MPTScsiRequestBuilder::build(frame, target.handle,
             request.fCommandDescriptorBlock, request.fCommandSize, request.fLogicalUnitBytes,
             static_cast<uint8_t>(request.fTaskAttribute), request.fTransferDirection,
             request.fRequestedTransferCount, queues.senseBufferAddress(smid),
             static_cast<uint8_t>(queues.senseBufferSize()),
-            request.fRequestedTransferCount ? &segment : nullptr,
-            request.fRequestedTransferCount ? 1 : 0, queues.chainBuffer(smid),
+            segmentCount ? segments : nullptr, segmentCount, queues.chainBuffer(smid),
             queues.chainBufferAddress(smid), queues.chainBufferSize());
         if (built != ScsiRequestBuildResult::success) {
+            session_.slots().cancel(smid);
+            return false;
+        }
+        if (request.fRequestedTransferCount &&
+            !queues.syncForDevice(queues.chainBuffer(smid), queues.chainBufferSize())) {
             session_.slots().cancel(smid);
             return false;
         }
@@ -69,6 +80,7 @@ public:
         task->handle = target.handle;
         task->target = request.fTargetID;
         task->tag = request.fTaskTagIdentifier;
+        task->opcode = request.fCommandSize ? request.fCommandDescriptorBlock[0] : 0;
         memcpy(task->lun, request.fLogicalUnitBytes, sizeof(task->lun));
         const uint64_t timeoutMs = request.fTimeoutInMilliSec ? request.fTimeoutInMilliSec : 60000;
         const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -81,6 +93,12 @@ public:
             session_.slots().cancel(smid);
             return false;
         }
+        os_log(OS_LOG_DEFAULT,
+            "H200 diagnostic submit smid=%u task=%llu target=%llu bytes=%llu dma=%016llx",
+            smid, static_cast<unsigned long long>(task->identifier),
+            static_cast<unsigned long long>(task->target),
+            static_cast<unsigned long long>(task->requested),
+            static_cast<unsigned long long>(request.fBufferIOVMAddr));
         return true;
     }
 
@@ -122,6 +140,7 @@ public:
         for (auto &entry : tasks_) if (&entry == task) { validTask = true; break; }
         if (!validTask || !task->action) return false;
         SCSIUserParallelResponse response{};
+        MPTScsiCompletion diagnostic{};
         response.version = kScsiUserParallelTaskResponseCurrentVersion1;
         response.fTargetID = task->target;
         response.fControllerTaskIdentifier = task->identifier;
@@ -134,6 +153,7 @@ public:
             if (!MPTScsiReplyMatchesRequest(reply.frame, queues.replyFrameSizeBytes(),
                     task->handle, task->requested, queues.senseBufferSize()) ||
                 !MPTDecodeScsiReply(reply.frame, queues.replyFrameSizeBytes(), decoded)) return false;
+            diagnostic = decoded;
             response.fBytesTransferred = decoded.transferCount;
             if (!MPTScsiIOCStatusAllowsCompletion(decoded.iocStatus) ||
                 !MPTScsiStateAllowsCompletion(decoded.scsiState)) {
@@ -153,6 +173,8 @@ public:
                         response.fBytesTransferred = 0;
                 }
                 if ((decoded.scsiState & MPI2_SCSI_STATE_AUTOSENSE_VALID) && decoded.senseCount) {
+                    if (!queues.syncForCPU(queues.senseBuffer(reply.smid), decoded.senseCount))
+                        return false;
                     response.fSenseLength = static_cast<uint8_t>(decoded.senseCount);
                     memcpy(response.fSenseBuffer, queues.senseBuffer(reply.smid), decoded.senseCount);
                 }
@@ -163,6 +185,13 @@ public:
         void *released = nullptr;
         if (!session_.slots().complete(reply.smid, released) || released != task) return false;
         OSAction *action = task->action;
+        os_log(OS_LOG_DEFAULT,
+            "H200 diagnostic complete smid=%u task=%llu target=%llu opcode=%02x scsi=%02x state=%02x ioc=%04x transferred=%u sense=%u response=%08x kind=%u",
+            reply.smid, static_cast<unsigned long long>(task->identifier),
+            static_cast<unsigned long long>(task->target), task->opcode,
+            diagnostic.scsiStatus, diagnostic.scsiState, diagnostic.iocStatus,
+            diagnostic.transferCount, diagnostic.senseCount, diagnostic.responseInfo,
+            static_cast<unsigned>(reply.kind));
         *task = {};
         complete(action, response);
         action->release();

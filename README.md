@@ -1,20 +1,27 @@
 # H200 DriverKit
 
-Experimental macOS DriverKit driver for the Dell H200 in IT mode (PCI
-`1000:0072`, subsystem `1028:1f1c`). The DEXT uses the shared MPI2/SCSI core in
-`src/`. The older KEXT implementation remains in the repository for comparison.
+<p align="center"><img src="assets/h200-popart.png" width="256" alt="Neon pixel-art Dell H200 SAS PCIe controller"></p>
 
-**Hardware status (2026-12-17):** Build 19 (`0.4.15`) started at 18:11:27.5
-and macOS reported `start(pci1000,72) fail` at 18:12:33.0, about 65.5 seconds
-later. Its diagnostic archive contained no phase logs that identify the last
-successful operation, so the duration only correlates with the former
-60-second waits; it does not prove which timeout fired. Build 20 (`0.4.16/20`)
-was later reported as `[activated enabled]` after the stale Build-19 process
-was stopped. That state does not prove that Build 20 bound to the H200 or
-initialized the IOC. The latest supplied IORegistry summary showed
-`pci1000,72` without H200Driver or SCSI target children and `busy 0`. The
-changes currently in this checkout have only been built locally; they have not
-been signed, installed, activated, or tested on hardware.
+Experimental macOS DriverKit driver for LSI/Broadcom Fusion-MPT MPI2 SAS
+controllers. The current PCI profiles cover SAS2004, SAS2008, SAS2108, SAS2116,
+SAS2208, and SAS2308 IDs documented by FreeBSD `mps`; the same SCSI/MPI2 core is
+shared across these profiles. Build 40 remains the installed test bundle for
+the Dell H200. Source changes after Build 40 are a broader candidate and need a
+new signed build before they reach the machine.
+
+**Hardware status (2026-12-18):** Build 39 reached `Start()` and returned
+success immediately, then observed IOC doorbell `0x40000501` (FAULT). It did
+not hang in Start or wait for MSI and did not enable DMA or publish targets.
+Build 40 adds a guarded Message Unit Reset for an explicitly faulted IOC before
+bus mastering, then requires READY. The Build 40 host status query reports it
+enabled and Build 39 disabled; runtime logs for this new attempt still need to
+be collected. No disk-write CDBs are enabled.
+
+The current source broadens PCI matching from Dell H200 subsystem `1028:1f1c`
+to explicit Fusion-MPT MPI2 vendor/device IDs. The provisioning profile grants
+a masked PCI match. Only the SAS2008 H200 is connected and hardware-tested so
+far; other listed families are candidate profiles, not confirmed hardware
+support. SAS3008/MPR is not matched yet.
 
 The host app's **Deactivate** action requests deactivation from macOS. For
 v0.4.9, macOS accepted the request but deferred completion until reboot.

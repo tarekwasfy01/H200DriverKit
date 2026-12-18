@@ -12,10 +12,15 @@
 #include <time.h>
 #include "MPTTaskManagement.hpp"
 #include "MPTTaskManagementLease.hpp"
+#include "MPTDeviceProfiles.hpp"
 #include <os/log.h>
 #include <new>
 #include <atomic>
 #include "DriverKitScsiTasks.hpp"
+
+#ifndef H200_DEXT_BUILD
+#define H200_DEXT_BUILD 0
+#endif
 
 static uint64_t H200Uptime() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 struct H200PhaseTimer {
@@ -45,6 +50,7 @@ struct H200DriverState {
     MPTTaskManagementLease management;
     bool topologyChanged = false;
     bool topologyEnumerated = false;
+    bool discoveryTimeoutReported = false;
     uint64_t topologyChangeTime = 0;
     uint64_t discoveryStartTime = 0;
     IODispatchQueue *auxiliary = nullptr;
@@ -65,7 +71,6 @@ struct H200Driver_IVars {
     std::atomic<bool> stopping{false};
     IODispatchQueue *auxiliary = nullptr;
     IODispatchQueue *interruptQueue = nullptr;
-    bool queuesConfigured = false;
 };
 
 static bool enabledProperty(H200Driver *driver, const char *name) {
@@ -93,7 +98,14 @@ void H200Driver::free() {
     os_log(OS_LOG_DEFAULT, "H200: free entered ivars=%{public}s", ivars ? "present" : "null");
     if (ivars) {
         // Stop() must have quiesced the device before freeing its state.
-        if (ivars->state) os_log(OS_LOG_DEFAULT, "H200: state retained after incomplete stop");
+        if (ivars->state) {
+            // An unconfirmed IOC reset means hardware may still DMA into these
+            // mappings. Keep the state and its owning ivars allocation pinned.
+            os_log(OS_LOG_DEFAULT, "H200: retaining driver state and DMA mappings after unconfirmed reset");
+            ivars = nullptr;
+            super::free();
+            return;
+        }
         if (ivars->auxiliary) ivars->auxiliary->release();
         if (ivars->interruptQueue) ivars->interruptQueue->release();
         ivars->~H200Driver_IVars();
@@ -105,34 +117,17 @@ void H200Driver::free() {
 
 kern_return_t IMPL(H200Driver, Start) {
     const uint64_t startedAt = H200Uptime();
-    os_log(OS_LOG_DEFAULT, "H200 phase=Start enter; registering dispatch queues");
-    if (!ivars) {
-        os_log(OS_LOG_DEFAULT, "H200: Start rejected because ivars are unavailable");
-        return kIOReturnNoMemory;
+    os_log(OS_LOG_DEFAULT, "H200 phase=Start enter build=%u",
+        static_cast<unsigned>(H200_DEXT_BUILD));
+    // Let the SCSI family establish its service and invoke the controller
+    // callbacks. Dispatch queues belong in UserInitializeController(), where
+    // the SCSIControllerDriverKit contract configures them.
+    kern_return_t result = Start(provider, SUPERDISPATCH);
+    if (result != kIOReturnSuccess) {
+        os_log(OS_LOG_DEFAULT, "H200: superclass Start failed 0x%x; unwinding", result);
+        Stop(provider, SUPERDISPATCH);
+        return result;
     }
-    if (!ivars->queuesConfigured) {
-        IODispatchQueue *auxiliary = nullptr;
-        IODispatchQueue *interruptQueue = nullptr;
-        kern_return_t queueResult = IODispatchQueue::Create("H200Auxiliary", 0, 0, &auxiliary);
-        if (queueResult == kIOReturnSuccess)
-            queueResult = IODispatchQueue::Create("H200Interrupt", 0, 0, &interruptQueue);
-        if (queueResult == kIOReturnSuccess)
-            queueResult = SetDispatchQueue("AuxiliaryQueue", auxiliary);
-        if (queueResult != kIOReturnSuccess) {
-            if (interruptQueue) interruptQueue->release();
-            if (auxiliary) auxiliary->release();
-            os_log(OS_LOG_DEFAULT, "H200: Start queue registration failed 0x%x", queueResult);
-            return queueResult;
-        }
-        ivars->auxiliary = auxiliary;
-        ivars->interruptQueue = interruptQueue;
-        ivars->queuesConfigured = true;
-        os_log(OS_LOG_DEFAULT, "H200: Start dispatch queues registered");
-    } else if (!ivars->auxiliary || !ivars->interruptQueue) {
-        os_log(OS_LOG_DEFAULT, "H200: Start rejected after dispatch queue transfer");
-        return kIOReturnNotReady;
-    }
-    const kern_return_t result = Start(provider, SUPERDISPATCH);
     os_log(OS_LOG_DEFAULT, "H200 phase=Start return status=0x%x duration_ms=%llu", result,
         static_cast<unsigned long long>((H200Uptime() - startedAt) / 1000000ULL));
     return result;
@@ -156,21 +151,23 @@ static void cancelSource(Source *source, OSAction *action) {
     if (action) action->release();
 }
 
-static void destroyState(H200DriverState *state, H200Driver *owner) {
-    if (!state) return;
+static bool destroyState(H200DriverState *state, H200Driver *owner) {
+    if (!state) return true;
     state->started = false;
-    if (state->session.running())
+    if (state->opened)
         state->registers.write(MPI2_HOST_INTERRUPT_MASK_OFFSET, UINT32_MAX);
+    if (!state->session.stopAfterQuiesce()) {
+        // Do not partially tear down anything while hardware may still DMA.
+        // Keep the state reachable so a later Stop can retry reset/quiesce.
+        if (owner->ivars) owner->ivars->state = state;
+        os_log(OS_LOG_DEFAULT, "H200: IOC reset unconfirmed; retaining DMA state");
+        return false;
+    }
     cancelSource(state->timer, state->timerAction);
     cancelSource(state->interrupt, state->interruptAction);
     if (state->targetAction) state->targetAction->release();
     if (state->auxiliary) state->auxiliary->release();
     if (state->interruptQueue) state->interruptQueue->release();
-    if (!state->session.stopAfterQuiesce()) {
-        // Never free queues or complete framework buffers while DMA may run.
-        os_log(OS_LOG_DEFAULT, "H200: IOC reset unconfirmed; retaining DMA state");
-        return;
-    }
     state->tasks.failAllAfterConfirmedReset([owner](OSAction *action, SCSIUserParallelResponse response) {
         owner->ParallelTaskCompletion(action, response);
     });
@@ -179,14 +176,14 @@ static void destroyState(H200DriverState *state, H200Driver *owner) {
     if (state->opened) state->pci->Close(owner);
     state->~H200DriverState();
     IOFree(state, sizeof(H200DriverState));
+    return true;
 }
 
 kern_return_t IMPL(H200Driver, Stop) {
     os_log(OS_LOG_DEFAULT, "H200: Stop entered");
     if (ivars) ivars->stopping.store(true);
-    auto *state = ivars ? ivars->state.load() : nullptr;
-    if (ivars) ivars->state = nullptr;
-    destroyState(state, this);
+    auto *state = ivars ? ivars->state.exchange(nullptr) : nullptr;
+    (void)destroyState(state, this);
     const auto result = Stop(provider, SUPERDISPATCH);
     os_log(OS_LOG_DEFAULT, "H200: superclass Stop returned 0x%x", result);
     return result;
@@ -234,6 +231,47 @@ static void completeQuiescedTasks(H200DriverState *state, H200Driver *owner) {
     });
 }
 
+static SCSIUserParallelResponse makeWriteProtectedResponse(
+        const SCSIUserParallelTask &request) {
+    SCSIUserParallelResponse response{};
+    response.version = kScsiUserParallelTaskResponseCurrentVersion1;
+    response.fTargetID = request.fTargetID;
+    response.fControllerTaskIdentifier = request.fControllerTaskIdentifier;
+    response.fServiceResponse = kSCSIServiceResponse_TASK_COMPLETE;
+    response.fCompletionStatus = kSCSITaskStatus_CHECK_CONDITION;
+    // Fixed-format sense: DATA PROTECT / WRITE PROTECTED. This is a local
+    // policy response; the command is never posted to the SAS2008.
+    response.fSenseBuffer[0] = 0x70;
+    response.fSenseBuffer[2] = 0x07;
+    response.fSenseBuffer[7] = 0x0A;
+    response.fSenseBuffer[12] = 0x27;
+    response.fSenseBuffer[13] = 0x00;
+    response.fSenseLength = 18;
+    return response;
+}
+
+static bool completeWriteProtectedTaskAsync(H200Driver *owner,
+        H200DriverState *state, OSAction *action,
+        const SCSIUserParallelTask &request) {
+    if (!owner || !state || !action) return false;
+    // Queue completion behind the current kernel callback on the controller's
+    // default queue. AuxiliaryQueue may be inside UserCreateTargetForID while
+    // the SCSI family waits for this very completion.
+    IODispatchQueue *defaultQueue = nullptr;
+    if (owner->CopyDispatchQueue(kIOServiceDefaultQueueName, &defaultQueue) !=
+            kIOReturnSuccess || !defaultQueue) return false;
+    const SCSIUserParallelResponse response = makeWriteProtectedResponse(request);
+    action->retain();
+    owner->retain();
+    defaultQueue->DispatchAsync(^{
+        owner->ParallelTaskCompletion(action, response);
+        action->release();
+        owner->release();
+    });
+    defaultQueue->release();
+    return true;
+}
+
 kern_return_t IMPL(H200Driver, SetPowerState) {
     os_log(OS_LOG_DEFAULT, "H200: SetPowerState entered flags=%08x", powerFlags);
     auto *state = ivars ? ivars->state.load() : nullptr;
@@ -248,13 +286,12 @@ kern_return_t IMPL(H200Driver, SetPowerState) {
             os_log(OS_LOG_DEFAULT, "H200: power transition reset unconfirmed; DMA retained");
         }
     } else if (state && state->sleeping && powerFlags == kIOServicePowerCapabilityOn) {
-        uint32_t id = 0, subsystem = 0;
+        uint32_t id = 0;
         uint16_t command = UINT16_MAX;
         state->pci->ConfigurationRead32(0, &id);
-        state->pci->ConfigurationRead32(0x2c, &subsystem);
         state->pci->ConfigurationRead16(4, &command);
         uint32_t doorbell = state->registers.read(MPI2_DOORBELL_OFFSET);
-        if (id == 0x00721000 && subsystem == 0x1f1c1028 && command != UINT16_MAX &&
+        if (MPT2ProfileForPCIIdentity(id) && command != UINT16_MAX &&
             doorbell != UINT32_MAX && !(doorbell & MPI2_DOORBELL_USED) &&
             (doorbell & MPI2_IOC_STATE_MASK) == MPI2_IOC_STATE_READY &&
             ((doorbell & MPI2_DOORBELL_WHO_INIT_MASK) >> MPI2_DOORBELL_WHO_INIT_SHIFT) != MPI2_WHOINIT_PCI_PEER) {
@@ -264,6 +301,7 @@ kern_return_t IMPL(H200Driver, SetPowerState) {
             if (ok) {
                 state->topologyEnumerated = false;
                 state->topologyChanged = false;
+                state->discoveryTimeoutReported = false;
                 state->discoveryStartTime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 state->registers.write(MPI2_HOST_INTERRUPT_MASK_OFFSET,
                     UINT32_MAX & ~static_cast<uint32_t>(MPI2_HIM_REPLY_INT_MASK));
@@ -290,14 +328,15 @@ kern_return_t IMPL(H200Driver, SetPowerState) {
 }
 
 // The framework must receive every required constraint before controller
-// initialization returns. Each task currently uses one contiguous DMA SGE.
+// initialization returns. DriverKit supplies one contiguous I/O virtual range;
+// the request builder may divide that range into smaller MPI SGE entries.
 static OSDictionary *makeHBAConstraints() {
     struct Constraint { const char *key; uint64_t value; };
     const Constraint values[] = {
         {kIOMaximumSegmentCountReadKey, 1},
         {kIOMaximumSegmentCountWriteKey, 1},
-        {kIOMaximumSegmentByteCountReadKey, MPI2_SGE_LENGTH_MASK},
-        {kIOMaximumSegmentByteCountWriteKey, MPI2_SGE_LENGTH_MASK},
+        {kIOMaximumSegmentByteCountReadKey, kMPT2MaximumSCSITransferBytes},
+        {kIOMaximumSegmentByteCountWriteKey, kMPT2MaximumSCSITransferBytes},
         {kIOMinimumSegmentAlignmentByteCountKey, 4},
         {kIOMaximumSegmentAddressableBitCountKey, 64},
         {kIOMinimumHBADataAlignmentMaskKey, 0xFFFFFFFFFFFFFFFCULL},
@@ -313,6 +352,25 @@ static OSDictionary *makeHBAConstraints() {
     return constraints;
 }
 
+static kern_return_t setGlobalTransferLimits(IOUserSCSIParallelInterfaceController *driver) {
+    OSDictionary *limits = OSDictionary::withCapacity(2);
+    if (!limits) return kIOReturnNoMemory;
+    OSNumber *readLimit = OSNumber::withNumber(kMPT2MaximumSCSITransferBytes, 64);
+    OSNumber *writeLimit = OSNumber::withNumber(kMPT2MaximumSCSITransferBytes, 64);
+    const bool inserted = readLimit && writeLimit &&
+        limits->setObject(kIOMaximumByteCountReadKey, readLimit) &&
+        limits->setObject(kIOMaximumByteCountWriteKey, writeLimit);
+    if (readLimit) readLimit->release();
+    if (writeLimit) writeLimit->release();
+    if (!inserted) {
+        limits->release();
+        return kIOReturnNoMemory;
+    }
+    const kern_return_t result = driver->SetProperties(limits);
+    limits->release();
+    return result;
+}
+
 kern_return_t IMPL(H200Driver, UserInitializeController) {
     H200PhaseTimer phase("UserInitializeController");
     os_log(OS_LOG_DEFAULT, "H200: UserInitializeController entered bringup=%u facts=%u",
@@ -326,18 +384,29 @@ kern_return_t IMPL(H200Driver, UserInitializeController) {
     kern_return_t constraintsResult = UserReportHBAConstraints(constraints);
     constraints->release();
     if (constraintsResult != kIOReturnSuccess) { os_log(OS_LOG_DEFAULT, "H200: HBA constraints rejected 0x%x", constraintsResult); return constraintsResult; }
+    const kern_return_t limitsResult = setGlobalTransferLimits(this);
+    if (limitsResult != kIOReturnSuccess) {
+        os_log(OS_LOG_DEFAULT, "H200: global transfer limits rejected 0x%x", limitsResult);
+        return limitsResult;
+    }
+    os_log(OS_LOG_DEFAULT, "H200: transfer limits read/write=%llu segment=%llu sglSegment=%llu",
+        static_cast<unsigned long long>(kMPT2MaximumSCSITransferBytes),
+        static_cast<unsigned long long>(kMPT2MaximumSCSITransferBytes),
+        static_cast<unsigned long long>(kMPT2MaximumSGLSegmentBytes));
     auto *pci = OSDynamicCast(IOPCIDevice, GetProvider());
     if (!pci) { os_log(OS_LOG_DEFAULT, "H200: provider is not IOPCIDevice"); return kIOReturnNotOpen; }
     kern_return_t openResult = pci->Open(this);
     if (openResult != kIOReturnSuccess) { os_log(OS_LOG_DEFAULT, "H200: PCI Open failed 0x%x", openResult); return kIOReturnNotOpen; }
-    uint32_t id = 0, subsystem = 0;
+    uint32_t id = 0;
     pci->ConfigurationRead32(0, &id);
-    pci->ConfigurationRead32(0x2c, &subsystem);
-    if (id != 0x00721000 || subsystem != 0x1f1c1028) {
-        os_log(OS_LOG_DEFAULT, "H200: PCI identity mismatch id=%08x subsystem=%08x", id, subsystem);
+    const auto *profile = MPT2ProfileForPCIIdentity(id);
+    if (!profile) {
+        os_log(OS_LOG_DEFAULT, "H200: unsupported Fusion-MPT PCI identity id=%08x; refusing DMA", id);
         pci->Close(this);
         return kIOReturnNoDevice;
     }
+    os_log(OS_LOG_DEFAULT, "H200: selected Fusion-MPT profile=%{public}s identity=%08x",
+        profile->name, id);
     void *memory = IOMallocZero(sizeof(H200DriverState));
     if (!memory) { pci->Close(this); return kIOReturnNoMemory; }
     auto *state = new (memory) H200DriverState(pci);
@@ -347,11 +416,24 @@ kern_return_t IMPL(H200Driver, UserInitializeController) {
         ivars->reconcileFailed.store(false);
     }
     state->opened = true;
-    if (!ivars->auxiliary || !ivars->interruptQueue) {
-        os_log(OS_LOG_DEFAULT, "H200: initialize rejected before dispatch queues were registered");
+    IODispatchQueue *auxiliary = nullptr;
+    IODispatchQueue *interruptQueue = nullptr;
+    kern_return_t queueResult = IODispatchQueue::Create("H200Auxiliary", 0, 0, &auxiliary);
+    if (queueResult == kIOReturnSuccess)
+        queueResult = IODispatchQueue::Create("H200Interrupt", 0, 0, &interruptQueue);
+    if (queueResult == kIOReturnSuccess)
+        queueResult = SetDispatchQueue("AuxiliaryQueue", auxiliary);
+    if (queueResult == kIOReturnSuccess)
+        queueResult = SetDispatchQueue("InterruptQueue", interruptQueue);
+    if (queueResult != kIOReturnSuccess) {
+        if (interruptQueue) interruptQueue->release();
+        if (auxiliary) auxiliary->release();
+        os_log(OS_LOG_DEFAULT, "H200: dispatch queue setup failed 0x%x", queueResult);
         destroyState(state, this);
-        return kIOReturnNotReady;
+        return queueResult;
     }
+    ivars->auxiliary = auxiliary;
+    ivars->interruptQueue = interruptQueue;
     state->auxiliary = ivars->auxiliary;
     state->interruptQueue = ivars->interruptQueue;
     ivars->auxiliary = nullptr;
@@ -391,20 +473,54 @@ kern_return_t IMPL(H200Driver, UserInitializeController) {
         destroyState(state, this);
         return kIOReturnUnsupported;
     }
-    // Never reset an already operational controller or one owned by a peer.
+    // Never reset a controller owned by a PCI peer. A faulted IOC cannot
+    // accept IOC_FACTS or normal queue traffic; attempt the MPI hard reset
+    // while bus mastering is still disabled, then require a fresh READY state.
     uint32_t doorbell = state->registers.read(MPI2_DOORBELL_OFFSET);
+    const uint32_t iocState = doorbell & MPI2_IOC_STATE_MASK;
+    const uint32_t owner = (doorbell & MPI2_DOORBELL_WHO_INIT_MASK) >>
+                           MPI2_DOORBELL_WHO_INIT_SHIFT;
     if (doorbell == UINT32_MAX || (doorbell & MPI2_DOORBELL_USED) ||
-        (doorbell & MPI2_IOC_STATE_MASK) != MPI2_IOC_STATE_READY ||
-        ((doorbell & MPI2_DOORBELL_WHO_INIT_MASK) >> MPI2_DOORBELL_WHO_INIT_SHIFT) == MPI2_WHOINIT_PCI_PEER) {
+        owner == MPI2_WHOINIT_PCI_PEER) {
         os_log(OS_LOG_DEFAULT, "H200: IOC not unowned READY doorbell=%08x state=%u used=%u owner=%u",
             doorbell, doorbell & MPI2_IOC_STATE_MASK,
             (doorbell & MPI2_DOORBELL_USED) != 0,
-            (doorbell & MPI2_DOORBELL_WHO_INIT_MASK) >> MPI2_DOORBELL_WHO_INIT_SHIFT);
+            owner);
         destroyState(state, this);
         return kIOReturnNotReady;
     }
-    // Both queues were registered in Start(), before the framework's
-    // synchronous controller initialization callback sequence begins.
+    if (iocState == MPI2_IOC_STATE_FAULT) {
+        uint16_t faultCode = 0;
+        faultCode = static_cast<uint16_t>(doorbell & MPI2_DOORBELL_FAULT_CODE_MASK);
+        if (decodingCommand & 0x0004) {
+            os_log(OS_LOG_DEFAULT, "H200: refusing diagnostic reset while PCI bus mastering is enabled");
+            destroyState(state, this);
+            return kIOReturnNotReady;
+        }
+        os_log(OS_LOG_DEFAULT,
+            "H200: IOC fault detected doorbell=%08x; attempting guarded diagnostic reset before DMA", doorbell);
+        const auto reset = MPIDiagnosticResetFaultToReady(state->registers);
+        doorbell = state->registers.read(MPI2_DOORBELL_OFFSET);
+        if (reset != IOCDiagnosticResetResult::success ||
+            (doorbell & MPI2_IOC_STATE_MASK) != MPI2_IOC_STATE_READY) {
+            os_log(OS_LOG_DEFAULT,
+                "H200: IOC fault recovery failed result=%u doorbell=%08x; no DMA was enabled",
+                static_cast<unsigned>(reset), doorbell);
+            destroyState(state, this);
+            return kIOReturnNotReady;
+        }
+        os_log(OS_LOG_DEFAULT,
+            "H200: IOC fault recovery confirmed READY priorFault=%04x doorbell=%08x; bus mastering remains disabled",
+            faultCode, doorbell);
+    } else if (iocState != MPI2_IOC_STATE_READY) {
+        os_log(OS_LOG_DEFAULT,
+            "H200: IOC is not READY; refusing to reset a non-fault state doorbell=%08x state=%u owner=%u",
+            doorbell, iocState, owner);
+        destroyState(state, this);
+        return kIOReturnNotReady;
+    }
+    // Both queues are registered here before controller bring-up begins;
+    // callbacks that require them can then run independently of this queue.
     kern_return_t ret = kIOReturnSuccess;
     if (ret == kIOReturnSuccess)
         ret = pci->ConfigureInterrupts(kIOInterruptTypePCIMessaged, 1, 1);
@@ -427,22 +543,39 @@ kern_return_t IMPL(H200Driver, UserInitializeController) {
         return kIOReturnNoDevice;
     }
     pci->ConfigurationWrite16(4, command | 0x0006);
+    uint16_t enabledCommand = UINT16_MAX;
+    pci->ConfigurationRead16(4, &enabledCommand);
+    os_log(OS_LOG_DEFAULT,
+        "H200: PCI DMA enable before=%04x after=%04x MSE=%u BME=%u",
+        command, enabledCommand,
+        (enabledCommand & 0x0002) != 0,
+        (enabledCommand & 0x0004) != 0);
+    if (enabledCommand == UINT16_MAX || (enabledCommand & 0x0006) != 0x0006) {
+        os_log(OS_LOG_DEFAULT,
+            "H200: refusing IOC_INIT because PCI memory/bus mastering did not stick");
+        destroyState(state, this);
+        return kIOReturnNotReady;
+    }
     state->registers.write(MPI2_HOST_INTERRUPT_MASK_OFFSET, UINT32_MAX);
     os_log(OS_LOG_DEFAULT, "H200 phase=Controller bring-up start");
     const uint64_t sessionStartedAt = H200Uptime();
     const auto result = state->session.start(false, true);
-    os_log(OS_LOG_DEFAULT, "H200 phase=Controller bring-up done status=%u duration_ms=%llu",
-        static_cast<unsigned>(result),
+    os_log(OS_LOG_DEFAULT, "H200 phase=Controller bring-up done result=%{public}s code=%u duration_ms=%llu",
+        MPTSessionResultName(result), static_cast<unsigned>(result),
         static_cast<unsigned long long>((H200Uptime() - sessionStartedAt) / 1000000ULL));
     if (result != MPTSessionResult::success) {
         const uint32_t failedDoorbell = state->registers.read(MPI2_DOORBELL_OFFSET);
         const uint32_t interruptStatus = state->registers.read(MPI2_HOST_INTERRUPT_STATUS_OFFSET);
+        uint16_t failedCommand = UINT16_MAX;
+        pci->ConfigurationRead16(4, &failedCommand);
         auto &queues = state->session.queues();
         const auto *request = reinterpret_cast<const uint8_t *>(queues.requestFrame(2));
         uint32_t requestWords[2]{};
         if (request) memcpy(requestWords, request, sizeof(requestWords));
-        os_log(OS_LOG_DEFAULT, "H200: controller startup failed result=%u doorbell=%08x state=%u used=%u owner=%u HIS=%08x postIndex=%u freeIndex=%u replyDescriptor=%016llx requestDMA=%08x freeDMA=%08x postDMA=%08x eventRequest=%08x:%08x",
-            static_cast<unsigned>(result), failedDoorbell,
+        os_log(OS_LOG_DEFAULT, "H200: controller startup failed result=%u pciCommand=%04x MSE=%u BME=%u doorbell=%08x state=%u used=%u owner=%u HIS=%08x postIndex=%u freeIndex=%u replyDescriptor=%016llx requestDMA=%08x freeDMA=%08x postDMA=%08x requestWords=%08x:%08x",
+            static_cast<unsigned>(result), failedCommand,
+            (failedCommand & 0x0002) != 0, (failedCommand & 0x0004) != 0,
+            failedDoorbell,
             failedDoorbell & MPI2_IOC_STATE_MASK,
             (failedDoorbell & MPI2_DOORBELL_USED) != 0,
             (failedDoorbell & MPI2_DOORBELL_WHO_INIT_MASK) >> MPI2_DOORBELL_WHO_INIT_SHIFT,
@@ -531,6 +664,7 @@ kern_return_t IMPL(H200Driver, UserStartController) {
     state->registers.write(MPI2_HOST_INTERRUPT_MASK_OFFSET,
         UINT32_MAX & ~static_cast<uint32_t>(MPI2_HIM_REPLY_INT_MASK));
     state->discoveryStartTime = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    state->discoveryTimeoutReported = false;
     state->started = true;
     // SAS discovery and target publication are completed from TimerOccurred.
     // StartController must not wait for firmware discovery to signal completion.
@@ -632,9 +766,17 @@ void IMPL(H200Driver, TimerOccurred) {
     }
     const bool discoveryReady = state->session.discoveryCompleteAndAcksDrained();
     if (!state->topologyEnumerated && !discoveryReady &&
+        !state->discoveryTimeoutReported &&
         now - state->discoveryStartTime > 60000000000ULL) {
-        stopOnFault(state, this, "initial SAS discovery timeout");
-        return;
+        state->discoveryTimeoutReported = true;
+        const uint32_t doorbell = state->registers.read(MPI2_DOORBELL_OFFSET);
+        const uint32_t interruptStatus =
+            state->registers.read(MPI2_HOST_INTERRUPT_STATUS_OFFSET);
+        os_log(OS_LOG_DEFAULT,
+            "H200: SAS discovery still pending after 60s; controller left operational HIS=%08x doorbell=%08x state=%u postIndex=%u freeIndex=%u configIdle=%u",
+            interruptStatus, doorbell, doorbell & MPI2_IOC_STATE_MASK,
+            session.replies().index(), session.queues().freeQueueIndex(),
+            session.config().idleForPolledConfig());
     }
     if (!ivars->reconcileInFlight.load() && discoveryReady &&
         (!state->topologyEnumerated || state->topologyChanged)) {
@@ -673,7 +815,13 @@ void IMPL(H200Driver, TimerOccurred) {
         stopOnFault(state, this, "watchdog scheduling failed");
 }
 
-kern_return_t IMPL(H200Driver, UserReportHBAHighestLogicalUnitNumber) { *value = 0x3fff; return kIOReturnSuccess; }
+kern_return_t IMPL(H200Driver, UserReportHBAHighestLogicalUnitNumber) {
+    // First hardware passes expose only the standard direct-access LUN 0.
+    // The full 0x3fff range caused macOS to probe phantom LUNs on enclosure
+    // and expander targets before multi-LUN behavior had been qualified.
+    *value = 0;
+    return kIOReturnSuccess;
+}
 kern_return_t IMPL(H200Driver, UserDoesHBASupportSCSIParallelFeature) { *result = false; return kIOReturnSuccess; }
 kern_return_t IMPL(H200Driver, UserInitializeTargetForID) {
     auto *state = ivars ? ivars->state.load() : nullptr;
@@ -707,6 +855,11 @@ static kern_return_t manageTask(H200Driver *owner, H200DriverState *state,
         !state->management.begin()) return kIOReturnSuccess;
     memset(frame, 0, state->session.queues().requestFrameSizeBytes());
     memcpy(frame, &request, sizeof(request));
+    if (!state->session.queues().syncForDevice(frame,
+            state->session.queues().requestFrameSizeBytes())) {
+        stopOnFault(state, owner, "task management DMA sync failed");
+        return kIOReturnSuccess;
+    }
     MPTRequestPoster<DriverKitPciRegisters>(state->registers).post(descriptor);
     if (state->debug)
         os_log(OS_LOG_DEFAULT, "H200: task management type=%02x target=%llu smid=%u",
@@ -771,20 +924,52 @@ kern_return_t IMPL(H200Driver, UserTargetResetRequest) {
 kern_return_t IMPL(H200Driver, UserReportInitiatorIdentifier) { *id = 0; return kIOReturnSuccess; }
 kern_return_t IMPL(H200Driver, UserReportHighestSupportedDeviceID) { *id = 127; return kIOReturnSuccess; }
 kern_return_t IMPL(H200Driver, UserReportMaximumTaskCount) {
-    auto *state = ivars ? ivars->state.load() : nullptr;
-    *count = state && state->session.slots().capacity() ? state->session.slots().capacity() : 1;
+    *count = 1; // Serialize diagnostic I/O until hardware stability is established.
     return kIOReturnSuccess;
 }
 kern_return_t IMPL(H200Driver, UserDoesHBAPerformDeviceManagement) { *result = true; return kIOReturnSuccess; }
 kern_return_t IMPL(H200Driver, UserProcessParallelTask) {
     auto *state = ivars ? ivars->state.load() : nullptr;
+    const bool targetEligible = state && request.fTargetID > 0 && request.fTargetID < 128 &&
+        state->session.targets()[request.fTargetID].eligibleSCSITarget();
+    const bool policyAllows = request.fCommandSize &&
+        MPTReadOnlyTransferAllowed(request.fCommandDescriptorBlock, request.fCommandSize,
+            request.fTransferDirection, request.fRequestedTransferCount);
     if (state && state->debug && request.fCommandSize)
-        os_log(OS_LOG_DEFAULT, "H200: submit target=%llu opcode=%02x bytes=%llu",
+        os_log(OS_LOG_DEFAULT, "H200: submit target=%llu opcode=%02x cdbBytes=%u direction=%u bytes=%llu active=%u",
             static_cast<unsigned long long>(request.fTargetID), request.fCommandDescriptorBlock[0],
-            static_cast<unsigned long long>(request.fRequestedTransferCount));
-    if (!state || !state->started || state->topologyChanged ||
-        (ivars && ivars->reconcileInFlight.load()) ||
+            request.fCommandSize, request.fTransferDirection,
+            static_cast<unsigned long long>(request.fRequestedTransferCount),
+            state->session.slots().activeCount());
+    // UserCreateTargetForID can synchronously initiate SCSI probes while
+    // reconciliation is still in flight on the auxiliary queue. Submission
+    // and reply processing remain serialized on the default queue.
+    if (state && state->started && !state->topologyChanged && request.fCommandSize &&
+        MPTReadOnlyWriteCDB(request.fCommandDescriptorBlock, request.fCommandSize) &&
+        !MPTReadOnlyTransferAllowed(request.fCommandDescriptorBlock, request.fCommandSize,
+            request.fTransferDirection, request.fRequestedTransferCount)) {
+        if (completeWriteProtectedTaskAsync(this, state, completion, request)) {
+            *response = kSCSIServiceResponse_Request_In_Process;
+            os_log(OS_LOG_DEFAULT,
+                "H200: blocked write CDB completed as DATA PROTECT target=%llu opcode=%02x bytes=%llu",
+                static_cast<unsigned long long>(request.fTargetID),
+                request.fCommandDescriptorBlock[0],
+                static_cast<unsigned long long>(request.fRequestedTransferCount));
+            return kIOReturnSuccess;
+        }
+    }
+    if (!state || !state->started || state->topologyChanged || !targetEligible ||
+        !policyAllows ||
         !state->tasks.submit(request, completion)) {
+        os_log(OS_LOG_DEFAULT,
+            "H200: task rejected target=%llu state=%u started=%u topologyChanged=%u targetEligible=%u policyAllowed=%u direction=%u cdbBytes=%u bytes=%llu active=%u opcode=%02x reconciling=%u",
+            static_cast<unsigned long long>(request.fTargetID), state != nullptr,
+            state && state->started, state && state->topologyChanged,
+            targetEligible, policyAllows, request.fTransferDirection, request.fCommandSize,
+            static_cast<unsigned long long>(request.fRequestedTransferCount),
+            state ? state->session.slots().activeCount() : 0,
+            request.fCommandSize ? request.fCommandDescriptorBlock[0] : 0,
+            ivars && ivars->reconcileInFlight.load());
         *response = kSCSIServiceResponse_SERVICE_DELIVERY_OR_TARGET_FAILURE;
         return kIOReturnSuccess;
     }
@@ -792,7 +977,7 @@ kern_return_t IMPL(H200Driver, UserProcessParallelTask) {
     return kIOReturnSuccess;
 }
 kern_return_t IMPL(H200Driver, UserGetDMASpecification) {
-    *maxTransferSize = MPI2_SGE_LENGTH_MASK;
+    *maxTransferSize = kH200DiagnosticTransferBytes;
     *alignment = 4;
     *numAddressBits = 64;
     *segmentType = kDMAOutputSegmentHost64;

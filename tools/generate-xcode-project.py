@@ -40,17 +40,20 @@ driver_iig=file('iig','driverkit/H200Driver/H200Driver.iig','sourcecode.iig')
 core_cpp=file('corecpp','driverkit/H200Driver/DriverKitCoreCompile.cpp','sourcecode.cpp.cpp')
 driver_cpp=file('cpp','driverkit/H200Driver/H200Driver.cpp','sourcecode.cpp.cpp')
 host_swift=file('swift','driverkit/Host/main.swift','sourcecode.swift')
+host_icon=file('hosticon','driverkit/Host/Assets/H200Host.icns','image.icns')
 dext=product('dext','com.tarekwasfy.h200.driver.dext','wrapper.driver-extension')
 app=product('app','H200Host.app','wrapper.application')
 dsrc=phase('dsrc','PBXSourcesBuildPhase',[buildfile('biig',driver_iig),buildfile('bcpp',driver_cpp),buildfile('bcore',core_cpp)])
 hsrc=phase('hsrc','PBXSourcesBuildPhase',[buildfile('bswift',host_swift)])
 dlink=phase('dlink','PBXFrameworksBuildPhase',[])
 hlink=phase('hlink','PBXFrameworksBuildPhase',[])
+dres=phase('dres','PBXResourcesBuildPhase',[buildfile('bdicon',host_icon)])
+hres=phase('hres','PBXResourcesBuildPhase',[buildfile('bicon',host_icon)])
 embed=phase('embed','PBXCopyFilesBuildPhase',[buildfile('bdext',dext,settings={'ATTRIBUTES':['CodeSignOnCopy','RemoveHeadersOnCopy']})],
             dstPath='$(SYSTEM_EXTENSIONS_FOLDER_PATH)',dstSubfolderSpec=1,name='Embed System Extensions')
 common={'CLANG_CXX_LANGUAGE_STANDARD':'c++17','CLANG_ENABLE_MODULES':'YES',
         'CODE_SIGN_STYLE':'Manual','DEVELOPMENT_TEAM':'9NND3237CS',
-        'CURRENT_PROJECT_VERSION':'23','MARKETING_VERSION':'0.4.19',
+        'CURRENT_PROJECT_VERSION':'28','MARKETING_VERSION':'0.4.24',
         'GENERATE_INFOPLIST_FILE':'YES','SWIFT_VERSION':'5.0'}
 projectcfg=configs('projectcfg',common)
 ds=dict(common,SDKROOT='driverkit',SUPPORTED_PLATFORMS='driverkit',DRIVERKIT_DEPLOYMENT_TARGET='24.0',
@@ -62,15 +65,15 @@ ds=dict(common,SDKROOT='driverkit',SUPPORTED_PLATFORMS='driverkit',DRIVERKIT_DEP
 hs=dict(common,SDKROOT='macosx',SUPPORTED_PLATFORMS='macosx',MACOSX_DEPLOYMENT_TARGET='15.0',
         PRODUCT_BUNDLE_IDENTIFIER='com.tarekwasfy.h200',PRODUCT_NAME='H200Host',
         CODE_SIGN_ENTITLEMENTS='driverkit/Host.entitlements',INFOPLIST_KEY_LSApplicationCategoryType='public.app-category.utilities',
-        INFOPLIST_KEY_CFBundleDisplayName='H200Host')
+        INFOPLIST_KEY_CFBundleDisplayName='H200Host',INFOPLIST_KEY_CFBundleIconFile='H200Host.icns')
 dt=obj('driver','PBXNativeTarget',buildConfigurationList=configs('dcfg',ds),
-       buildPhases=[dsrc,dlink],buildRules=[],dependencies=[],name='H200Driver',
+       buildPhases=[dsrc,dlink,dres],buildRules=[],dependencies=[],name='H200Driver',
        productName='com.tarekwasfy.h200.driver',productReference=dext,productType='com.apple.product-type.driver-extension')
 ht=obj('host','PBXNativeTarget',buildConfigurationList=configs('hcfg',hs),
-       buildPhases=[hsrc,hlink,embed],buildRules=[],dependencies=[dep('hostdep','driver')],
+       buildPhases=[hsrc,hlink,hres,embed],buildRules=[],dependencies=[dep('hostdep','driver')],
        name='H200Host',productName='H200Host',productReference=app,productType='com.apple.product-type.application')
 products=group('products',[dext,app],name='Products')
-main=group('main',[driver_iig,driver_cpp,core_cpp,host_swift,products])
+main=group('main',[driver_iig,driver_cpp,core_cpp,host_swift,host_icon,products])
 project=obj('project','PBXProject',attributes={'LastUpgradeCheck':'2650'},
             buildConfigurationList=projectcfg,compatibilityVersion='Xcode 14.0',
             developmentRegion='en',hasScannedForEncodings=0,knownRegions=['en','Base'],

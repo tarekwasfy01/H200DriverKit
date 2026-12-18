@@ -103,6 +103,23 @@ public:
         }
         freeIndex = freeDepth - 1;
         memset(postQueue, 0xff, postBytes);
+        if constexpr (Dma::kSeparateRegions) {
+            // SMID zero is reserved. A nonzero word distinguishes a stale
+            // DMA view from one that sees host writes to the request pool.
+            static_cast<uint8_t *>(requestRegion.cpuAddress)[0] = 0xa5;
+            const bool requestVisible = syncForDevice(requestRegion.cpuAddress, requestRegion.length) &&
+                dma.validateQueueMapping(requestRegion);
+            static_cast<uint8_t *>(requestRegion.cpuAddress)[0] = 0;
+            const bool requestRestored = syncForDevice(requestRegion.cpuAddress, requestRegion.length);
+            const bool ringsVisible = syncForDevice(hardwareQueuesRegion.cpuAddress, hardwareQueuesRegion.length) &&
+                dma.validateQueueMapping(hardwareQueuesRegion);
+            if (!requestVisible || !requestRestored || !ringsVisible) {
+                os_log(OS_LOG_DEFAULT, "H200 DMA validation: request=%u rings=%u",
+                    requestVisible, ringsVisible);
+                release();
+                return -6;
+            }
+        }
         return 0;
     }
 
@@ -117,13 +134,31 @@ public:
         postQueue = nullptr;
         freeIndex = 0;
         requestRegion = {};
+        hardwareQueuesRegion = {};
         freeRegion = {};
         postRegion = {};
         for (auto &slot : slotRegions) slot = {};
         for (auto &reply : replyRegions) reply = {};
     }
     bool addressesFit32Bits() const {
-        if constexpr (Dma::kSeparateRegions) return requestBase && freeQueue && postQueue;
+        if constexpr (Dma::kSeparateRegions) {
+            if (!requestRegion.valid() || !hardwareQueuesRegion.valid() ||
+                !freeQueue || !postQueue ||
+                !rangeFits32Bits(requestRegion) ||
+                !rangeFits32Bits(hardwareQueuesRegion)) return false;
+            for (unsigned index = 0; index < requestCount; ++index) {
+                if (!slotRegions[index].chain.valid() ||
+                    !slotRegions[index].sense.valid() ||
+                    !slotRegions[index].config.valid() ||
+                    !rangeFits32Bits(slotRegions[index].chain) ||
+                    !rangeFits32Bits(slotRegions[index].sense) ||
+                    !rangeFits32Bits(slotRegions[index].config)) return false;
+            }
+            for (unsigned index = 0; index < freeDepth; ++index)
+                if (!replyRegions[index].valid() ||
+                    !rangeFits32Bits(replyRegions[index])) return false;
+            return true;
+        }
         else return dma.highAddress() == 0;
     }
     unsigned requestFrameSizeWords() const { return static_cast<unsigned>(requestBytes / 4); }
@@ -168,9 +203,25 @@ public:
         else return dma.busAddress(configBuffer(smid));
     }
     size_t configBufferSize() const { return kMPTConfigBufferBytes; }
+    bool syncForDevice(const void *pointer, size_t length) const {
+        if constexpr (Dma::kSeparateRegions) return dma.sync(pointer, length, true);
+        return true;
+    }
+    bool syncForCPU(const void *pointer, size_t length) const {
+        if constexpr (Dma::kSeparateRegions) return dma.sync(pointer, length, false);
+        return true;
+    }
     unsigned freeQueueIndex() const { return freeIndex; }
+    uint32_t firstReplyFrameAddress() const {
+        if (!freeQueue || !freeDepth) return 0;
+        return OSSwapLittleToHostInt32(freeQueue[0]);
+    }
     unsigned freeQueueDepth() const { return freeDepth; }
     unsigned postQueueDepth() const { return postDepth; }
+    void logReplyRingMapping() const {
+        if constexpr (Dma::kSeparateRegions)
+            (void)dma.validateQueueMapping(hardwareQueuesRegion);
+    }
     MPI2_REPLY_DESCRIPTORS_UNION *replyPostQueue() const {
         return reinterpret_cast<MPI2_REPLY_DESCRIPTORS_UNION *>(postQueue);
     }
@@ -204,9 +255,11 @@ public:
     bool recycleReplyFrame(uint32_t address) {
         void *frame = nullptr;
         if (!freeQueue || !resolveReplyFrame(address, frame)) return false;
-        if (++freeIndex >= freeDepth) freeIndex = 0;
-        freeQueue[freeIndex] = OSSwapHostToLittleInt32(address);
+        const unsigned nextIndex = (freeIndex + 1) % freeDepth;
+        freeQueue[nextIndex] = OSSwapHostToLittleInt32(address);
         __sync_synchronize();
+        if (!syncForDevice(&freeQueue[nextIndex], sizeof(freeQueue[0]))) return false;
+        freeIndex = nextIndex;
         return true;
     }
     uint64_t requestAddress() const {
@@ -244,15 +297,25 @@ private:
     // Keep only the storage actually used by each backend.
     SlotRegions slotRegions[Dma::kSeparateRegions ? MPTRequestSlotLayout::kMaximumNormalCredits + 1 : 1]{};
     MPTDmaRegion replyRegions[Dma::kSeparateRegions ? kMaximumReplyFrames : 1]{};
-    MPTDmaRegion requestRegion{}, freeRegion{}, postRegion{};
+    MPTDmaRegion requestRegion{}, hardwareQueuesRegion{}, freeRegion{}, postRegion{};
 
     bool allocateSeparate(size_t postBytes) {
         if constexpr (!Dma::kSeparateRegions) return false;
         else {
             if (freeDepth > kMaximumReplyFrames ||
-                !allocateRegion("request frames", (requestCount + 1) * requestBytes, requestRegion) ||
-                !allocateRegion("reply free ring", freeDepth * sizeof(uint32_t), freeRegion) ||
-                !allocateRegion("reply post ring", postBytes, postRegion)) return false;
+                !allocateRegion("request frames", (requestCount + 1) * requestBytes, requestRegion)) return false;
+            // Match FreeBSD mps_alloc_hw_queues(): allocate both hardware
+            // rings together, with the post ring immediately after the
+            // 16-byte-aligned free ring. Keep subregions as views only; the
+            // DMA allocator owns and releases hardwareQueuesRegion once.
+            const size_t freeBytes = freeDepth * sizeof(uint32_t);
+            const size_t postOffset = align16(freeBytes);
+            if (!allocateRegion("reply free/post rings", postOffset + postBytes,
+                                hardwareQueuesRegion)) return false;
+            freeRegion = {hardwareQueuesRegion.cpuAddress,
+                          hardwareQueuesRegion.deviceAddress, freeBytes};
+            postRegion = {static_cast<uint8_t *>(hardwareQueuesRegion.cpuAddress) + postOffset,
+                          hardwareQueuesRegion.deviceAddress + postOffset, postBytes};
             for (unsigned index = 0; index < requestCount; ++index) {
                 auto &slot = slotRegions[index];
                 if (!allocateRegion("chain buffer", kMPTChainBufferBytes, slot.chain) ||
@@ -282,6 +345,10 @@ private:
             os_log(OS_LOG_DEFAULT, "H200 DMA: %{public}s (%zu bytes) failed, allocator result %d", name, bytes, error);
             return false;
         }
+    }
+    static bool rangeFits32Bits(const MPTDmaRegion &region) {
+        return region.valid() && region.deviceAddress <= UINT32_MAX &&
+               region.length - 1 <= UINT32_MAX - region.deviceAddress;
     }
     static void setAddress(U64 &field, uint64_t address) {
         field.Low = OSSwapHostToLittleInt32(static_cast<uint32_t>(address));

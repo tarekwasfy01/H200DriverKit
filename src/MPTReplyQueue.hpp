@@ -15,6 +15,7 @@ struct MPTReply {
     uint16_t smid = 0;
     uint8_t msixIndex = 0;
     uint32_t replyFrameAddress = 0;
+    uint64_t rawDescriptor = UINT64_MAX;
     void *frame = nullptr;
 };
 
@@ -35,16 +36,29 @@ public:
         }
 
         auto *ringBytes = reinterpret_cast<volatile void *>(ring);
+        auto *entry = reinterpret_cast<uint64_t *>(ring) + index_;
+        if (!storage_.syncForCPU(entry, sizeof(*entry))) {
+            result.kind = MPTReplyKind::unsupported;
+            return result;
+        }
         const uint64_t raw = OSReadLittleInt64(ringBytes, index_ * sizeof(uint64_t));
-        if (raw == UINT64_MAX) return result;
+        const uint8_t flags = raw & MPI2_RPY_DESCRIPT_FLAGS_TYPE_MASK;
+        // An address reply can become visible before its upper word. Leave
+        // that slot alone until the IOC publishes the reply frame address.
+        if (flags == MPI2_RPY_DESCRIPT_FLAGS_UNUSED ||
+            (flags == MPI2_RPY_DESCRIPT_FLAGS_ADDRESS_REPLY &&
+             static_cast<uint32_t>(raw >> 32) == UINT32_MAX)) return result;
+        result.rawDescriptor = raw;
         __sync_synchronize();
         OSWriteLittleInt64(ringBytes, index_ * sizeof(uint64_t), UINT64_MAX);
+        if (!storage_.syncForDevice(entry, sizeof(*entry))) {
+            result.kind = MPTReplyKind::unsupported;
+            return result;
+        }
 
         MPI2_REPLY_DESCRIPTORS_UNION descriptor{};
         memcpy(&descriptor, &raw, sizeof(descriptor));
 
-        const uint8_t flags = descriptor.Default.ReplyFlags &
-                            MPI2_RPY_DESCRIPT_FLAGS_TYPE_MASK;
         result.msixIndex = descriptor.Default.MSIxIndex;
         // The SMID occupies the same offset in the MPI2 descriptor variants.
         // Preserve it for an unsupported descriptor so the caller can fail
@@ -57,7 +71,8 @@ public:
             result.kind = MPTReplyKind::addressReply;
             result.replyFrameAddress = OSSwapLittleToHostInt32(
                 descriptor.AddressReply.ReplyFrameAddress);
-            if (!storage_.resolveReplyFrame(result.replyFrameAddress, result.frame)) {
+            if (!storage_.resolveReplyFrame(result.replyFrameAddress, result.frame) ||
+                !storage_.syncForCPU(result.frame, storage_.replyFrameSizeBytes())) {
                 result.kind = MPTReplyKind::unsupported;
                 result.frame = nullptr;
             }

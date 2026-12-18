@@ -23,13 +23,17 @@ The synchronous initialization path reads IOC Facts, performs IOC_INIT,
 registers SAS events, and issues PORT_ENABLE with bounded waits. It does not
 wait for SAS discovery or enumerate targets before returning. Discovery and
 CONFIG-page scans run later from the timer on the controller's default serial
-queue.
+queue. If firmware has not completed discovery after 60 seconds, the driver
+logs controller and reply-ring state once and keeps the IOC operational so a
+late discovery event can still publish targets; it does not reset the HBA just
+because that event was delayed or missed.
 
-The IIG-declared `AuxiliaryQueue` is registered from `Start()` before calling
-the superclass, so the queue map exists before the SCSI family begins its
-synchronous initialization callbacks. The separate interrupt queue is passed
-directly to the interrupt dispatch source. Both queues are transferred to the
-controller state during `UserInitializeController()`.
+The IIG-declared `AuxiliaryQueue` and the `InterruptQueue` are created and
+registered from `UserInitializeController()`, as required by the
+SCSIControllerDriverKit queue setup sequence. The interrupt dispatch source
+uses the registered interrupt queue. Both queues are transferred to the
+controller state during initialization. `Start()` immediately delegates to
+the SCSI family so it can establish the service and invoke that callback.
 
 That default queue is the only consumer of reply descriptors and the only
 queue that touches MPI controller state. The interrupt source runs on
@@ -52,7 +56,28 @@ addresses. The historical Build-19 failure after about 65.5 seconds remains
 unlocalized because its archive has no phase markers. The new offline build
 cannot establish whether the physical H200 starts or publishes targets.
 
+Build 27 added a failure-only snapshot when a polled MPI command times out:
+the complete reply-post ring occupancy (with up to four descriptors), its
+depth and host indices, interrupt registers, IOC doorbell, and the submitted
+request frame's DMA address. This helps distinguish a command that the IOC
+never consumed from one whose reply was posted somewhere the host missed.
+
+Build 28 sends the read-only IOC Page 8 header request before event
+registration, following FreeBSD `mps_config_get_ioc_pg8()`. Its result tells
+the next hardware run whether ordinary request/reply queue traffic works
+independently of EVENT_NOTIFICATION.
+
 The direct build uses `iig`, Clang, and Swift from the selected Xcode
 installation. Regenerate the Xcode project with
 `tools/generate-xcode-project.py`. The direct build check does not replace
 Xcode signing or hardware verification.
+
+### Controller initialization writes and disk write policy
+
+Bring-up necessarily writes PCI command bits (memory decoding and bus mastering),
+MPI doorbell words, queue indices, and MPI request descriptors to the H200. These
+writes initialize and operate the controller; they are not SCSI data writes to
+attached drives. The first-test SCSI path remains fail-closed and accepts only
+its explicit read-only CDB allowlist. Do not remove the `H200EnableControllerBringup`
+gate to solve a queue timeout: the current hardware run already reached IOC_INIT
+and failed on the first operational MPI request/reply checkpoint.

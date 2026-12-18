@@ -12,7 +12,7 @@ public:
     virtual void free() LOCALONLY override;
     virtual kern_return_t Stop(IOService * provider) override;
     virtual kern_return_t SetPowerState(uint32_t powerFlags) override;
-    virtual void InterruptOccurred(OSAction * action TARGET, uint64_t count, uint64_t time) TYPE(IOInterruptDispatchSource::InterruptOccurred);
+    virtual void InterruptOccurred(OSAction * action TARGET, uint64_t count, uint64_t time) TYPE(IOInterruptDispatchSource::InterruptOccurred) QUEUENAME(InterruptQueue);
     virtual void TimerOccurred(OSAction * action TARGET, uint64_t time) TYPE(IOTimerDispatchSource::TimerOccurred);
     virtual void AsyncTargetEventHandler(OSAction * action TARGET, uint32_t targetID) = 0;
     virtual void AsyncCreateTargetForID(OSAction * action, uint32_t targetID) TYPE(H200Driver::AsyncTargetEventHandler) QUEUENAME(AuxiliaryQueue);

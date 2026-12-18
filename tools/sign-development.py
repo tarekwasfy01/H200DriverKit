@@ -40,11 +40,26 @@ def pci_match_is_subset(required, granted):
     # DriverKit development profiles may grant a masked PCI match. A signed
     # match may only constrain additional bits of that grant.
     pattern = r"0x([0-9a-fA-F]{8})(?:&0x([0-9a-fA-F]{8}))?"
-    def decode(value):
+    def decode_one(value):
         match = re.fullmatch(pattern, value) if isinstance(value, str) else None
         return (int(match[1], 16), int(match[2], 16) if match[2] else 0xffffffff) if match else None
-    r, g = decode(required), decode(granted)
-    return bool(r and g and (r[1] & g[1]) == g[1] and (r[0] & g[1]) == (g[0] & g[1]))
+    required_matches = required.split() if isinstance(required, str) else []
+    granted_matches = granted.split() if isinstance(granted, str) else []
+    if not required_matches or not granted_matches:
+        return False
+    for required_match in required_matches:
+        r = decode_one(required_match)
+        if not r:
+            return False
+        permitted_by_grant = False
+        for granted_match in granted_matches:
+            g = decode_one(granted_match)
+            if g and (r[1] & g[1]) == g[1] and (r[0] & g[1]) == (g[0] & g[1]):
+                permitted_by_grant = True
+                break
+        if not permitted_by_grant:
+            return False
+    return True
 
 
 def entitlement_permitted(key, required, granted):
@@ -100,6 +115,7 @@ def prepare(profile_path, template_path, bundle_id, include_builtin=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--identity", required=True, help="Local codesign identity name or SHA-1")
+    parser.add_argument("--host-identity", help="Host-app identity; defaults to --identity")
     parser.add_argument("--keychain", type=Path, help="Optional local signing keychain")
     parser.add_argument("--builtin", action="store_true", help="Use the PCI built-in grant if present in the profile")
     parser.add_argument("--driver-profile", required=True, type=Path)
@@ -119,6 +135,10 @@ def main():
     identities = run("/usr/bin/security", "find-identity", "-v", "-p", "codesigning", *keychain, capture=True)
     if b"0 valid identities found" in identities:
         parser.error("No valid local code-signing identity is available")
+    host_identity = args.host_identity or args.identity
+    for identity in {args.identity, host_identity}:
+        if identity.encode() not in identities:
+            parser.error("A requested local code-signing identity is unavailable")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as temp:
         staging = Path(temp) / "H200Host.app"
@@ -135,7 +155,8 @@ def main():
             # of relying on codesign to coerce another plist representation.
             path.write_bytes(plistlib.dumps(ent, fmt=plistlib.FMT_XML, sort_keys=True))
             keychain_args = ["--keychain", str(args.keychain)] if args.keychain else []
-            run("/usr/bin/codesign", "--force", "--sign", args.identity, "--timestamp=none",
+            identity = args.identity if name == "driver" else host_identity
+            run("/usr/bin/codesign", "--force", "--sign", identity, "--timestamp=none",
                 *keychain_args, "--options", "runtime", "--generate-entitlement-der",
                 "--entitlements", str(path), str(bundle))
             signed_entitlements = CODE_SIGNATURE["verify_signature_and_certificate"](
